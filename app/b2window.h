@@ -1,0 +1,258 @@
+#pragma once
+
+#include "aiconfig.h"
+#include "aicredentials.h"
+#include "aifeedback.h"
+#include "b2assetserver.h"
+#include "imageset.h"
+#include "ocr.h"
+#include "settings.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QLineEdit>
+#include <QMainWindow>
+#include <QPointF>
+#include <QPushButton>
+#include <QRect>
+#include <QUrl>
+#include <QMap>
+#include <QSet>
+#include <QStringList>
+#include <QVector>
+#include <functional>
+
+namespace h2d {
+
+class WebBrowserPage;
+class WebView2Host;
+
+struct B2Page {
+    QString id;
+    QString name;
+    QString routeHint;
+    Document document;
+    QString mediaUrl;
+    bool blocksDetected = false;
+    // Live browser tab. The page only owns a frozen snapshot (`document`) once
+    // the user picks an annotation tool; until then it is live-only.
+    bool isWeb = false;
+    bool webLive = false;
+    bool webLoading = false;
+    bool nameAuto = false;
+    QUrl webUrl;
+    WebBrowserPage *webWidget = nullptr;
+};
+
+// Native desktop shell window hosting the unified React/Radix B2 workbench
+// inside Microsoft Edge WebView2 (Windows), backed directly by EditHere's C++20
+// capture, block-detection, Windows OCR, pinned image windows, and Agent feedback core.
+class B2Window final : public QMainWindow {
+    Q_OBJECT
+  public:
+    explicit B2Window(const AppSettings &settings, const QString &settingsFile = {}, QWidget *parent = nullptr);
+    ~B2Window() override;
+
+    void openCapturedDocument(Document doc, bool replaceExisting = false);
+    bool openMediaPath(const QString &path);
+    bool allowReplace();
+    void openEmpty();
+    // Manual entry: navigates the active web tab, or opens a new one when the
+    // active page is an image.
+    void openWebUrl(const QUrl &url);
+    void openWebUrl(const QString &url);
+    // Agent entry: replaces the workspace with a single live tab for `url`.
+    bool openWebUrlForAgent(const QUrl &url);
+    void focusWebAddress();
+    void setPageContext(const QString &pageContext);
+    void setAgentSession(bool active, const QString &outputPath = {},
+                         const FeedbackExportOptions &options = {}, const QString &reason = {},
+                         const QString &sessionId = {});
+    void setPreferences(const AppSettings &settings);
+    using SettingsApplyHandler = std::function<QString(const AppSettings &)>;
+    void setSettingsApplyHandler(SettingsApplyHandler handler) { settingsApplyHandler_ = std::move(handler); }
+    void navigateToView(const QString &viewId);
+    void trackWorkspaceChanges();
+    void triggerOpenDialog();
+
+    bool hasDocument() const { return !pages_.isEmpty(); }
+    bool hasImageSet() const { return isImageSetProject_ || frozenPageCount() > 1; }
+    bool hasUnsavedChanges() const { return dirty_; }
+    bool startsNewWorkspaceOnCapture() const { return isImageSetProject_; }
+    bool isAgentSessionActive() const { return agentSession_; }
+
+  signals:
+    void captureRequested(bool append);
+    void openVideoRequested(const QString &path);
+    void pinImageRequested(const QImage &image);
+    void preferencesUpdated(const AppSettings &settings);
+    void agentSessionCompleted(const QString &outputPath, int annotationCount,
+                               const QString &schemaVersion, const QString &imageFile,
+                               const QString &previewFile);
+    void agentSessionCancelled();
+    void webviewFailed(const QString &reason);
+    void workspaceSnapshotReceived();
+    void workspaceChanged();
+
+  protected:
+    void showEvent(QShowEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
+
+  private:
+    friend class StartupFlowTestAccess;
+    void handleWebMessage(const QJsonObject &message);
+    void handleDropFilePaths(const QJsonObject &message, const QStringList &paths);
+    void sendRpcResult(const QJsonValue &id, bool ok, const QJsonValue &data = {},
+                       const QString &error = {}, const QString &errorCode = {}, const QJsonObject &errorDetails = {});
+    void sendRpcFailure(const QJsonValue &id, const std::exception &error, bool agentComplete = false);
+    std::function<void(const QJsonObject &)> rpcResultObserver_;
+    static QJsonObject buildRpcResult(const QJsonValue &id, bool ok, const QJsonValue &data,
+                                      const QString &error, const QString &errorCode,
+                                      const QJsonObject &errorDetails = {});
+    void pushEvent(const QString &eventName, const QJsonObject &data);
+    void pushSessionState();
+    void pushAgentSessionState(const QString &reason = {});
+    void resetWorkspace();
+    void appendCapturedDocument(Document doc);
+    QString uniquePageName(const QString &baseName) const;
+    void markWorkspaceDirty();
+    QJsonObject requestWorkspaceSnapshot();
+
+    QJsonObject buildSessionStateJson() const;
+    QJsonObject buildDoctorSnapshotJson() const;
+    QJsonObject buildDiagnosticsJson() const;
+    QJsonObject buildPreferencesJson() const;
+    QJsonObject buildAiStateJson() const;
+    QJsonObject buildSkillsStateJson() const;
+    QJsonArray buildPagesJson() const;
+    QJsonArray blocksForPage(const B2Page &page) const;
+    void syncDwmTitleBar(bool dark);
+    void toggleFullscreen();
+    bool maximizedBeforeFullscreen_ = false;
+    bool isEffectiveDark() const;
+    void preloadAiCredentials();
+    void runStartupSkillCheckIfNeeded();
+    void resetBlockDetectionQueue();
+    void enqueueBlockDetection(const QStringList &pageIds, bool prioritizeActive = false);
+    void pumpBlockDetectionQueue();
+
+    Document buildDocumentFromJsPage(const B2Page &basePage, const QJsonObject &jsPage) const;
+    ImageSet buildImageSetFromPayload(const QJsonObject &payload, bool confirmParents = false) const;
+    void buildBundleFromPayload(const QJsonObject &payload, const FeedbackExportOptions &options,
+                                FeedbackBundle *outBundle, int *outCount, QString *outSchema) const;
+    bool openVideoByPath(const QString &path);
+    void handleOpenFilesDialog(const QJsonValue &rpcId);
+    void handleSaveTextDialog(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleUpdatePageImage(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleCopyImage(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleSaveImageDialog(const QJsonValue &rpcId, const QJsonObject &params);
+    QString saveProject(const QJsonObject &payload, const QString &suggested);
+    void handleSaveProjectDialog(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleCopyFeedbackBundle(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleSaveSettings(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleDiagnosticsExport(const QJsonValue &rpcId);
+    void handleDiagnosticsOpenFolder(const QJsonValue &rpcId);
+    void handleSkillsSync(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleOcrRect(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleAgentComplete(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleAiSaveProviders(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleAiTestConnection(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleAiAnalyze(const QJsonValue &rpcId, const QJsonObject &params);
+
+    B2Page *findPage(const QString &pageId);
+    const B2Page *findPage(const QString &pageId) const;
+    B2Page *activePage();
+    const B2Page *activePage() const;
+    // Pages that carry a frozen image. A web tab that has not been frozen is
+    // excluded from export, save and image-set detection.
+    QVector<const B2Page *> frozenPages() const;
+    int frozenPageCount() const;
+    QJsonArray buildFrozenPagesJson() const;
+    // Finds the payload entry for `page`, so a live tab never shifts the match.
+    QJsonObject payloadPageFor(const B2Page &page, const QJsonArray &payloadPages) const;
+
+    void buildWebShell();
+    void styleWebBar(bool dark);
+    QString appendWebPage(const QUrl &url);
+    void activateWebPage(const QString &pageId, bool focusView);
+    WebBrowserPage *ensureWebWidget(B2Page &page);
+    void disposeWebWidgets();
+    void syncWebPageState(B2Page &page);
+    void applyWebSnapshot(const QString &pageId, const Document &document);
+    // Positions the active tab's browser surface over the canvas rect reported
+    // by the React shell; React itself stays visible around it.
+    void updateWebOverlay();
+    void updateWebBar();
+    void handleWebOpen(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleWebCanvasRect(const QJsonObject &params);
+    void handleWebFreeze(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleWebLive(const QJsonValue &rpcId, const QJsonObject &params);
+
+    B2AssetServer server_;
+    WebView2Host *webview_ = nullptr;
+    QWidget *shell_ = nullptr;
+    QLineEdit *webAddress_ = nullptr;
+    QPushButton *webBack_ = nullptr;
+    QPushButton *webForward_ = nullptr;
+    QPushButton *webReload_ = nullptr;
+    QPushButton *webStop_ = nullptr;
+    QPushButton *webNewTab_ = nullptr;
+    QPushButton *webZoomOut_ = nullptr;
+    QPushButton *webZoomReset_ = nullptr;
+    QPushButton *webZoomIn_ = nullptr;
+    // Canvas rect in webview_ coordinates (device-independent pixels).
+    QRect webCanvasRect_;
+    bool webCanvasVisible_ = false;
+    bool webFocusPending_ = false;
+    bool webFreezing_ = false;
+    // Scroll delta (image pixels) between two freezes of the same tab, reported
+    // with the freeze result so the shell can move its annotations with the page.
+    QPointF webShift_;
+    QString webShiftPageId_;
+    QJsonValue pendingWebFreezeId_;
+    QString pendingWebFreezePageId_;
+    OcrEngine *ocr_ = nullptr;
+    AiCredentials *aiCredentials_ = nullptr;
+    AiFeedbackClient *aiClient_ = nullptr;
+    SettingsApplyHandler settingsApplyHandler_;
+    AppSettings settings_;
+    QString settingsFile_;
+    QMap<QString, QString> apiKeys_;
+    QJsonValue pendingAiTestId_;
+    QJsonValue pendingAiAnalyzeId_;
+    QString pendingView_;
+    QString snapshotRequest_;
+    QJsonObject workspaceSnapshot_;
+    qint64 lastInputTokens_ = 0;
+    qint64 lastOutputTokens_ = 0;
+
+    QVector<B2Page> pages_;
+    QString activePageId_;
+    QString setTitle_;
+    QString pageContext_;
+    QJsonArray groupNotes_;
+    bool isImageSetProject_ = false;
+
+    bool agentSession_ = false;
+    QString agentOutput_;
+    QString agentDiagnosticSession_;
+    FeedbackExportOptions agentExportOptions_;
+    bool jsReady_ = false;
+    bool aiCredentialLoadStarted_ = false;
+    bool dirty_ = false;
+    bool checkingReplacement_ = false;
+    int workspaceGeneration_ = 0;
+    bool savingProject_ = false;
+    bool changedWhileSaving_ = false;
+    bool uiDarkOverride_ = false;
+    bool hasDarkOverride_ = false;
+    bool startupSkillSyncChecked_ = false;
+
+    quint64 detectGeneration_ = 0;
+    QStringList detectQueue_;
+    QSet<QString> detectPending_;
+    bool detectRunning_ = false;
+};
+
+} // namespace h2d

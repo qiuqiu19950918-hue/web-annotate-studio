@@ -1,0 +1,2219 @@
+#include "controller.h"
+#include "agentprotocol.h"
+#include "agentserver.h"
+#include "autostart.h"
+#include "b2window.h"
+#include "diagnostics.h"
+#include "overlay.h"
+#include "capturetoolbar.h"
+#include "pinnedimagewindow.h"
+#include "guide.h"
+#include "localauth.h"
+#include "settingsdialog.h"
+#include "ui.h"
+#include "webview2host.h"
+#include <QApplication>
+#include <QDir>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QClipboard>
+#include <QMimeData>
+#include <QCryptographicHash>
+#include <QDialog>
+#include <QFileInfo>
+#include <QFileDialog>
+#include <QFile>
+#include <QEventLoop>
+#include <QFutureWatcherBase>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSettings>
+#include <QFontDatabase>
+#include <QKeySequenceEdit>
+#include <QLabel>
+#include <QLocalSocket>
+#include <QMenu>
+#include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QPainter>
+#include <QPushButton>
+#include <QScopeGuard>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
+#ifdef Q_OS_WIN
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+using namespace h2d;
+namespace h2d {
+class StartupFlowTestAccess {
+  public:
+    static const auto &pages(const B2Window &window) { return window.pages_; }
+    static QJsonArray blocks(const B2Window &window, const B2Page &page) { return window.blocksForPage(page); }
+    static const auto &pins(const Controller &controller) { return controller.pins_; }
+    static const auto &activePage(const B2Window &window) { return window.activePageId_; }
+    static bool webCanvasVisible(const B2Window &window) { return window.webCanvasVisible_; }
+    static QJsonObject snapshot(B2Window &window) {
+        return {{"generation", window.workspaceGeneration_}, {"pages", window.buildPagesJson()}};
+    }
+    static void observeRpcResult(B2Window &window, QJsonObject &result) {
+        window.rpcResultObserver_ = [&result](const QJsonObject &response) { result = response; };
+    }
+    static QJsonObject rpcResult(bool ok, const QJsonValue &data, const QString &message, const QString &code) {
+        return B2Window::buildRpcResult(12, ok, data, message, code);
+    }
+    static void rpc(B2Window &window, QString method, QJsonObject params = {}) {
+        window.handleWebMessage({{"type", "rpc"}, {"id", 1}, {"method", method}, {"params", params}});
+    }
+    static void setCapture(Controller &controller, bool value) { controller.capturing_ = value; }
+    static void holdCapture(Controller &controller) {
+        controller.captureIo_.prepare = [](QObject *, std::function<void()>, bool) {};
+    }
+    static void countCaptures(Controller &controller, int &count) {
+        controller.captureIo_.prepare = [&count](QObject *, std::function<void()>, bool) { ++count; };
+    }
+    static QString applySettings(Controller &controller, const AppSettings &settings) {
+        return controller.applySettingsTransaction(settings);
+    }
+    static void captureFixture(Controller &controller, const ScreenFrame &frame, int &reads) {
+        controller.captureIo_.prepare = [](QObject *, std::function<void()> ready, bool) { ready(); };
+        controller.captureIo_.grab = [frame, &reads](CaptureCallback done) {
+            ++reads;
+            done({frame}, {});
+        };
+    }
+    static Overlay *overlay(const Controller &controller) { return controller.overlays_.value(0); }
+#ifdef Q_OS_WIN
+    static void useLegacyUi(Controller &controller) { controller.useB2Ui_ = false; }
+    static void checkHiddenAtCapture(Controller &controller, bool &hidden) {
+        const auto grab = controller.captureIo_.grab;
+        controller.captureIo_.grab = [&controller, &hidden, grab](CaptureCallback done) {
+            hidden = controller.b2Window_ && !controller.b2Window_->isVisible();
+            grab(std::move(done));
+        };
+    }
+    static B2Window *workbench(const Controller &controller) { return controller.b2Window_.get(); }
+    static bool postHotkey(const GlobalShortcut &shortcut, WORD key) {
+        return PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, shortcut.shortcutId_,
+                                  MAKELPARAM(MOD_CONTROL | MOD_ALT | MOD_SHIFT, key));
+    }
+#endif
+};
+}
+
+class StartupFlowTests : public QObject {
+    Q_OBJECT
+    static AppSettings quietSettings() {
+        auto settings = defaultSettings();
+        settings.shortcuts["capture"] = {};
+        settings.shortcuts["annotate"] = {};
+        settings.shortcuts["pinClipboard"] = {};
+        settings.captureOnStartup = false;
+        return settings;
+    }
+    static Editor *editorOf(Controller &controller) {
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        return tray && tray->contextMenu() ? qobject_cast<Editor *>(tray->contextMenu()->parentWidget()) : nullptr;
+    }
+    static bool annotation(Controller &controller, GlobalShortcut *shortcut, bool viaTray) {
+        if (!viaTray) return QMetaObject::invokeMethod(shortcut, "triggered", Qt::DirectConnection);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        if (!tray) return false;
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        return true;
+    }
+  private slots:
+    void initTestCase() {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() == "offscreen") {
+            const QString fonts = qEnvironmentVariable("WINDIR") + "/Fonts/";
+            QFontDatabase::addApplicationFont(fonts + "segoeui.ttf");
+            QFontDatabase::addApplicationFont(fonts + "msyh.ttc");
+        }
+#endif
+        applyTheme(ThemeMode::Light);
+    }
+    void magnifierRemainsVisibleWithoutDelay() {
+        ScreenFrame frame;
+        frame.image=QImage(800,600,QImage::Format_RGB32);
+        frame.image.fill(QColor(220,180,140));
+        frame.logicalGeometry=QRect(0,0,800,600);
+        Overlay overlay(frame);
+        overlay.show();
+        QMouseEvent move(QEvent::MouseMove,QPointF(200,200),QPointF(200,200),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(&overlay,&move);
+        const auto before=overlay.grab().toImage();
+        QTest::qWait(320);
+        const auto after=overlay.grab().toImage();
+        const QPoint probe = (QPointF(227, 250) * after.devicePixelRatio()).toPoint();
+        QVERIFY(before.pixelColor(probe).lightness() > 205);
+        QVERIFY(after.pixelColor(probe).lightness() > 205);
+        QTest::mousePress(&overlay,Qt::LeftButton,Qt::NoModifier,QPoint(200,200));
+        QMouseEvent drag(QEvent::MouseMove,QPointF(300,300),QPointF(300,300),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&overlay,&drag);
+        const auto rendered=overlay.grab().toImage();
+        QDir().mkpath("../artifacts/capture-preview");
+        rendered.save("../artifacts/capture-preview/magnifier.png");
+    }
+    void captureShortcutsUseConfiguredKeysAndKeypadReturn() {
+        ScreenFrame frame;
+        frame.image = QImage(800, 600, QImage::Format_RGB32);
+        frame.image.fill(Qt::white);
+        frame.logicalGeometry = frame.image.rect();
+        Overlay overlay(frame);
+        auto shortcuts = defaultSettings().shortcuts;
+        shortcuts["capturePin"] = QKeySequence("Alt+Shift+P");
+        shortcuts["captureSave"] = {};
+        shortcuts["captureBrush"] = QKeySequence("Ctrl+R");
+        overlay.setShortcuts(shortcuts);
+        overlay.show();
+
+        const QPoint start(100, 100), end(300, 250);
+        QTest::mousePress(&overlay, Qt::LeftButton, Qt::NoModifier, start);
+        QMouseEvent drag(QEvent::MouseMove, end, overlay.mapToGlobal(end), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&overlay, &drag);
+        QTest::mouseRelease(&overlay, Qt::LeftButton, Qt::NoModifier, end);
+        QVERIFY(!overlay.selection().isEmpty());
+
+        auto *toolbar = overlay.findChild<CaptureToolbar *>();
+        QVERIFY(toolbar);
+        for (const auto *button : toolbar->findChildren<QPushButton *>()) {
+            const auto glyph = button->property("glyphName").toString();
+            if (glyph == "pin")
+                QVERIFY(button->toolTip().endsWith(shortcuts.value("capturePin").toString(QKeySequence::NativeText)));
+            if (glyph == "image-save")
+                QCOMPARE(button->toolTip(), button->accessibleName());
+        }
+
+        QSignalSpy pinned(&overlay, &Overlay::pinRequested);
+        QSignalSpy saved(&overlay, &Overlay::saveRequested);
+        QSignalSpy annotated(&overlay, &Overlay::accepted);
+        QTest::keyClick(&overlay, Qt::Key_P);
+        QTest::keyClick(&overlay, Qt::Key_T, Qt::ControlModifier);
+        QTest::keyClick(&overlay, Qt::Key_S, Qt::ControlModifier);
+        QTest::keyClick(&overlay, Qt::Key_S);
+        QCOMPARE(pinned.count(), 0);
+        QCOMPARE(saved.count(), 0);
+        QTest::keyClick(&overlay, Qt::Key_P, Qt::AltModifier | Qt::ShiftModifier);
+        QCOMPARE(pinned.count(), 1);
+        QTest::keyClick(&overlay, Qt::Key_B);
+        QCOMPARE(toolbar->markupTool(), CaptureMarkupTool::None);
+        QTest::keyClick(&overlay, Qt::Key_R, Qt::ControlModifier);
+        QCOMPARE(toolbar->markupTool(), CaptureMarkupTool::Brush);
+        QTest::keyClick(&overlay, Qt::Key_Escape);
+        QCOMPARE(toolbar->markupTool(), CaptureMarkupTool::None);
+        QTest::keyClick(&overlay, Qt::Key_Enter, Qt::KeypadModifier);
+        QCOMPARE(annotated.count(), 1);
+    }
+
+    void b2KeepsNestedCandidatesAfterTheFirstEighteen() {
+        B2Window window(quietSettings());
+        B2Page page;
+        page.id = "nested";
+        page.document.image = QImage(960, 720, QImage::Format_RGB32);
+        for (int i = 0; i < 24; ++i)
+            page.document.candidates.append({QRect(20 + i * 24, 20, 16, 16), {}});
+        page.document.candidates.append({page.document.candidates.first().bounds, {}});
+        page.document.candidates.append({QRect(150, 220, 30, 20), {}});
+        page.document.candidates.append({QRect(125, 200, 170, 90), {}});
+        page.document.candidates.append({QRect(100, 150, 440, 320), {}});
+        page.document.candidates.append({page.document.image.rect(), {}});
+
+        const auto blocks = StartupFlowTestAccess::blocks(window, page);
+        QCOMPARE(blocks.size(), 27);
+        const auto bounds = [&](int index) {
+            const auto box = blocks[index].toObject()["source"].toObject();
+            return QRect(box["x1"].toInt(), box["y1"].toInt(),
+                         box["x2"].toInt() - box["x1"].toInt(), box["y2"].toInt() - box["y1"].toInt());
+        };
+        QCOMPARE(bounds(24), QRect(150, 220, 30, 20));
+        QVERIFY(bounds(25).contains(bounds(24)));
+        QVERIFY(bounds(26).contains(bounds(25)));
+    }
+
+    void overlappingWindowsNeverSelectBehindFront() {
+        ScreenFrame frame;
+        frame.image=QImage(800,600,QImage::Format_RGB32); frame.image.fill(Qt::white);
+        frame.logicalGeometry=QRect(0,0,800,600); frame.windowScopeAvailable=true;
+        frame.frontWindows={{QRect(100,100,200,200),manualTarget()}, {QRect(0,0,500,500),manualTarget()}};
+        Overlay overlay(frame); overlay.show();
+        QSignalSpy accepted(&overlay,&Overlay::accepted);
+        QTest::mouseMove(&overlay,QPoint(400,400));
+        QTest::mouseMove(&overlay,QPoint(150,150));
+        QTest::mouseClick(&overlay,Qt::LeftButton,Qt::NoModifier,QPoint(150,150));
+        // A click no longer ends the capture: it settles the region and the bar beside
+        // it offers what to do next, so the picture only reaches the editor once 批注
+        // is chosen.
+        QCOMPARE(accepted.count(),0);
+        QTest::keyClick(&overlay,Qt::Key_Return);
+        QCOMPARE(accepted.count(),1);
+        QCOMPARE(accepted.first().first().toRect(),QRect(100,100,200,200));
+    }
+    void hybridWindowCapturePrefersRealOsWindow() {
+        QImage shot(800, 600, QImage::Format_RGB32);
+        shot.fill(QColor(220, 224, 232));
+        {
+            QPainter p(&shot);
+            // Draw App A window with header + inner visual panels that detectBlocks() will segment.
+            p.fillRect(QRect(80, 60, 520, 420), QColor(248, 249, 251));
+            p.fillRect(QRect(80, 60, 520, 44), QColor(36, 41, 52));
+            p.fillRect(QRect(110, 140, 210, 120), QColor(210, 225, 248));
+            p.fillRect(QRect(340, 140, 220, 260), QColor(232, 236, 242));
+        }
+        auto winTarget = manualTarget();
+        winTarget["source"] = "window";
+        winTarget["windowId"] = "42";
+
+        ScreenFrame frame;
+        frame.image = shot;
+        frame.logicalGeometry = QRect(0, 0, 800, 600);
+        frame.nativeGeometry = QRect(0, 0, 800, 600);
+        frame.nativePixels = true;
+        frame.windowScopeAvailable = true;
+        frame.elementProbingAllowed = false;
+        frame.frontWindows = {{QRect(80, 60, 520, 420), winTarget}};
+        frame.captureWindows = {{QRect(80, 60, 520, 420), QStringLiteral("App A"), QStringLiteral("appA.exe")}};
+
+        Overlay overlay(frame);
+        overlay.show();
+        overlay.setFixedSize(800, 600);
+        QTRY_VERIFY_WITH_TIMEOUT(overlay.findChildren<QFutureWatcherBase *>().isEmpty(), 5000);
+
+        // Hovering App A's titlebar or flat background selects the whole App A OS window.
+        QTest::mouseMove(&overlay, QPoint(200, 80));
+        QTest::qWait(40);
+        QVERIFY(overlay.hovered().has_value());
+        QCOMPARE(overlay.hovered()->bounds, QRect(80, 60, 520, 420));
+
+        QTest::mouseMove(&overlay, QPoint(200, 420));
+        QTest::qWait(40);
+        QVERIFY(overlay.hovered().has_value());
+        QCOMPARE(overlay.hovered()->bounds, QRect(80, 60, 520, 420));
+
+        // Hovering an inner pixel-bordered card inside App A detects that visual block.
+        QTest::mouseMove(&overlay, QPoint(215, 200));
+        QTest::qWait(40);
+        QVERIFY(overlay.hovered().has_value());
+        const QRect innerBounds = overlay.hovered()->bounds;
+        QVERIFY(innerBounds != QRect(80, 60, 520, 420));
+        QVERIFY(QRect(80, 60, 520, 420).contains(innerBounds));
+        QVERIFY(innerBounds.contains(QPoint(215, 200)));
+
+        // Pressing Tab toggles cleanly up to the whole window, and again back down to the visual block.
+        QTest::keyClick(&overlay, Qt::Key_Tab);
+        QTest::qWait(30);
+        QVERIFY(overlay.hovered().has_value());
+        QCOMPARE(overlay.hovered()->bounds, QRect(80, 60, 520, 420));
+        QTest::keyClick(&overlay, Qt::Key_Tab);
+        QTest::qWait(30);
+        QVERIFY(overlay.hovered().has_value());
+        QCOMPARE(overlay.hovered()->bounds, innerBounds);
+        overlay.hide();
+    }
+    void magnifierToggleDefaultsOn() {
+        Editor editor;
+        auto button=editor.findChild<QPushButton *>("toggleMagnifier");
+        auto canvas=editor.findChild<Canvas *>();
+        QVERIFY(button && canvas); QVERIFY(button->isChecked()); QVERIFY(canvas->magnifierEnabled());
+        button->click(); QVERIFY(!canvas->magnifierEnabled());
+        button->click(); QVERIFY(canvas->magnifierEnabled());
+        auto doc=fromImage(QImage(800,600,QImage::Format_RGB32),"file","预览");
+        doc.image.fill(Qt::white); doc.png=encodePng(doc.image);
+        canvas->setDocument(&doc); canvas->setMode(Canvas::Rectangle); canvas->setZoom(1);
+        canvas->show(); editor.resize(1100,800); editor.show();
+        QTest::mousePress(canvas,Qt::LeftButton,Qt::NoModifier,QPoint(100,100));
+        QMouseEvent move(QEvent::MouseMove,QPointF(300,250),QPointF(300,250),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(canvas,&move);
+        QDir().mkpath("../artifacts/capture-preview");
+        canvas->grab().save("../artifacts/capture-preview/editor-magnifier.png");
+    }
+    void captureArrowAdjustmentSurvivesRelease() {
+        ScreenFrame frame;
+        frame.image=QImage(600,400,QImage::Format_RGB32);
+        frame.image.fill(Qt::white);
+        frame.logicalGeometry=QRect(0,0,300,200);
+        Overlay overlay(frame);
+        overlay.show();
+        QSignalSpy accepted(&overlay,&Overlay::accepted);
+        QTest::mousePress(&overlay,Qt::LeftButton,Qt::NoModifier,QPoint(20,20));
+        QMouseEvent move(QEvent::MouseMove,QPointF(80,60),QPointF(80,60),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&overlay,&move);
+        QTest::keyClick(&overlay,Qt::Key_Right);
+        QTest::keyClick(&overlay,Qt::Key_Down);
+        QTest::mouseRelease(&overlay,Qt::LeftButton,Qt::NoModifier,QPoint(80,60));
+        // Releasing keeps the region and the arrows that were pressed while it was
+        // being drawn are still part of it; 批注 is what hands it on.
+        QCOMPARE(accepted.count(),0);
+        QTest::keyClick(&overlay,Qt::Key_Return);
+        QCOMPARE(accepted.count(),1);
+        QCOMPARE(accepted.first().first().toRect(),dragRect(QPoint(40,40),QPoint(161,121),frame.image.size()));
+    }
+    void firstManualStartShowsGuideInsteadOfCapture() {
+        QTemporaryDir directory;
+        const auto stateFile = directory.filePath("settings.ini");
+        auto settings = quietSettings();
+        settings.captureOnStartup = true;
+        Controller controller(nullptr, settings, stateFile);
+        auto editor = editorOf(controller);
+        QVERIFY(editor);
+        controller.start(false, {}, false, !hasSeenGuide(stateFile));
+        QTRY_VERIFY(editor->isVisible() && editor->guideActive());
+        QVERIFY(editor->hasDocument());
+        QVERIFY(!hasSeenGuide(stateFile));
+        QVERIFY(editor->document().notes.isEmpty());
+        QVERIFY(!editor->document().dirty);
+        editor->dismissGuide();
+        QVERIFY(hasSeenGuide(stateFile));
+        QVERIFY(!editor->guideActive());
+        QVERIFY(editor->hasDocument());
+        editor->hide();
+    }
+    void openWindowStartupShowsEmptyEditorWithoutCapture() {
+        QTemporaryDir directory;
+        auto settings = quietSettings();
+        settings.captureOnStartup = true;
+        Controller controller(nullptr, settings, directory.filePath("settings.ini"));
+#ifdef Q_OS_WIN
+        StartupFlowTestAccess::useLegacyUi(controller);
+#endif
+        int captures = 0;
+        StartupFlowTestAccess::countCaptures(controller, captures);
+        auto editor = editorOf(controller);
+        QVERIFY(editor);
+        controller.start(false, {}, false, true, true);
+        QVERIFY(editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        QVERIFY(!editor->guideActive());
+        QCOMPARE(captures, 0);
+    }
+    void loginLaunchDefersGuideUntilManualActivation() {
+        QTemporaryDir directory;
+        const auto stateFile = directory.filePath("settings.ini");
+        auto settings = quietSettings();
+        settings.captureOnStartup = true;
+        Controller controller(nullptr, settings, stateFile);
+        auto editor = editorOf(controller);
+        QVERIFY(editor);
+        controller.start(false, {}, true, true);
+        QTest::qWait(400); // A capture would have created its native overlay by now.
+        QVERIFY(!editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        QVERIFY(!editor->guideActive());
+        for (auto widget : QApplication::topLevelWidgets())
+            QVERIFY(qobject_cast<Overlay *>(widget) == nullptr);
+        QVERIFY(!hasSeenGuide(stateFile));
+        controller.activate();
+        QTRY_VERIFY(editor->isVisible() && editor->guideActive());
+        editor->dismissGuide();
+        QVERIFY(hasSeenGuide(stateFile));
+        editor->hide();
+        controller.activate();
+        QVERIFY(editor->isVisible());
+        QVERIFY(!editor->guideActive());
+        editor->hide();
+    }
+    void seenGuideDoesNotReappearOnLaterManualStartup() {
+        QTemporaryDir directory;
+        const auto stateFile = directory.filePath("settings.ini");
+        QVERIFY(markGuideSeen(nullptr, stateFile));
+        Controller controller(nullptr, quietSettings(), stateFile);
+        auto editor = editorOf(controller);
+        QVERIFY(editor);
+        controller.start(false, {}, false, !hasSeenGuide(stateFile));
+        QVERIFY(!editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        QVERIFY(!editor->guideActive());
+        controller.showGuide();
+        QTRY_VERIFY(editor->guideActive());
+        editor->dismissGuide();
+        QVERIFY(hasSeenGuide(stateFile));
+        editor->hide();
+    }
+    void openingFirstImageKeepsItDuringGuide() {
+        QTemporaryDir directory;
+        const auto stateFile = directory.filePath("settings.ini");
+        const auto imageFile = directory.filePath("original.png");
+        QImage original(240, 160, QImage::Format_ARGB32);
+        original.fill(QColor("#4081c4"));
+        QVERIFY(original.save(imageFile));
+        Controller controller(nullptr, quietSettings(), stateFile);
+        auto editor = editorOf(controller);
+        controller.start(false, imageFile, false, true);
+        QTRY_VERIFY(editor->guideActive());
+        QCOMPARE(editor->document().image.convertToFormat(original.format()), original);
+        editor->dismissGuide();
+        QCOMPARE(editor->document().image.convertToFormat(original.format()), original);
+        editor->hide();
+    }
+    void settingsGuideEntryKeepsDocumentAndDiscardsDraft() {
+        QTemporaryDir directory;
+        const auto stateFile = directory.filePath("settings.ini");
+        auto settings = quietSettings();
+        QVERIFY(saveSettings(settings, nullptr, stateFile));
+        Controller controller(nullptr, settings, stateFile);
+        auto editor = editorOf(controller);
+        QImage original(640, 480, QImage::Format_ARGB32);
+        original.fill(Qt::white);
+        auto document = fromImage(original, "test", "用户正在编辑的截图");
+        Note note;
+        note.isGlobal = true;
+        note.comment = "界面更轻盈，色彩更克制。";
+        document.notes.append(note);
+        document.dirty = true;
+        editor->setDocument(document);
+        controller.showGuide();
+        editor->findChild<QPushButton *>("guideNext")->click();
+        QCOMPARE(editor->findChild<GuideOverlay *>()->currentStep(), 1);
+        bool entryClicked = false;
+        QTimer::singleShot(30, [&] {
+            auto dialog = qobject_cast<SettingsDialog *>(QApplication::activeModalWidget());
+            QVERIFY(dialog);
+            auto draft = dialog->findChild<QCheckBox *>("captureOnStartup");
+            auto guide = dialog->findChild<QPushButton *>("restartGuide");
+            QVERIFY(draft && guide);
+            draft->setChecked(!settings.captureOnStartup);
+            connect(dialog, &SettingsDialog::guideRequested, dialog, [&] { entryClicked = true; });
+            QTimer::singleShot(800, dialog, &QDialog::reject);
+            QTest::mouseClick(guide, Qt::LeftButton);
+        });
+        controller.openSettings();
+        QVERIFY(entryClicked);
+        QTRY_VERIFY(editor->guideActive());
+        QCOMPARE(editor->findChild<GuideOverlay *>()->currentStep(), 0);
+        QCOMPARE(editor->document().id, document.id);
+        QCOMPARE(editor->document().png, document.png);
+        QVERIFY(editor->document().notes == document.notes);
+        QVERIFY(editor->document().dirty);
+        QCOMPARE(loadSettings(stateFile).captureOnStartup, settings.captureOnStartup);
+        editor->dismissGuide();
+        QVERIFY(hasSeenGuide(stateFile));
+        editor->hide();
+    }
+#ifdef Q_OS_LINUX
+    void missingWaylandShortcutPortalDoesNotBlockOtherSettings() {
+        const auto previous = qgetenv("XDG_SESSION_TYPE");
+        qputenv("XDG_SESSION_TYPE", "wayland");
+        QTemporaryDir directory;
+        const auto stateFile = directory.filePath("settings.ini");
+        auto settings = quietSettings();
+        settings.language = LanguageMode::SimplifiedChinese; // This test binary has no embedded QM resource.
+        settings.shortcuts["capture"] = QKeySequence("Ctrl+Shift+F8");
+        settings.shortcuts["annotate"] = QKeySequence("Ctrl+Shift+F9");
+        Controller controller(nullptr, settings, stateFile);
+        auto capture = controller.findChild<GlobalShortcut *>("captureShortcut");
+        QVERIFY(capture && capture->unavailable());
+        bool saved = false;
+        QTimer::singleShot(0, &controller, [&] {
+            auto dialog = qobject_cast<SettingsDialog *>(QApplication::activeModalWidget());
+            QVERIFY(dialog);
+            auto notice = dialog->findChild<QLabel *>("globalShortcutNotice");
+            QVERIFY(notice && !notice->isHidden() && !notice->text().isEmpty());
+            dialog->findChild<QCheckBox *>("captureOnStartup")->setChecked(true);
+            QTimer::singleShot(3000, dialog, &QDialog::reject);
+            dialog->findChild<QPushButton *>("settingsSave")->click();
+            saved = dialog->result() == QDialog::Accepted;
+        });
+        controller.openSettings();
+        QVERIFY(saved);
+        const auto stored = loadSettings(stateFile);
+        QVERIFY(stored.captureOnStartup);
+        QCOMPARE(stored.shortcuts, settings.shortcuts);
+        QVERIFY(capture->sequence().isEmpty());
+        QVERIFY(capture->unavailable());
+        qputenv("XDG_SESSION_TYPE", previous);
+    }
+#endif
+    void annotationShortcutOpensEmptyWindow() {
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        auto editor = editorOf(controller);
+        auto shortcut = controller.findChild<GlobalShortcut *>("annotateShortcut");
+        auto trayAction = editor ? editor->findChild<QAction *>("trayAnnotate") : nullptr;
+        QVERIFY(editor && shortcut && trayAction);
+        QVERIFY(!editor->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(shortcut, "triggered", Qt::DirectConnection));
+        QVERIFY(editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        QVERIFY(editor->findChild<QWidget *>("emptyWell")->isVisible());
+
+        QImage picture(120, 80, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        editor->setDocument(fromImage(picture, "file", "现有图片"));
+        editor->hide();
+        trayAction->trigger();
+        QTRY_VERIFY(editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        editor->hide();
+    }
+    void macTrayActivationOnlyOpensTheMenu() {
+#ifndef Q_OS_MACOS
+        QSKIP("Cocoa reports menu tracking as a tray Trigger.");
+#else
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        StartupFlowTestAccess::holdCapture(controller);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        auto editor = editorOf(controller);
+        QVERIFY(tray && editor);
+        QVERIFY(QMetaObject::invokeMethod(tray, "activated", Qt::DirectConnection,
+            Q_ARG(QSystemTrayIcon::ActivationReason, QSystemTrayIcon::Trigger)));
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QVERIFY(!controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        auto capture = editor->findChild<QAction *>("trayCapture");
+        QVERIFY(capture);
+        capture->trigger();
+        QTRY_VERIFY(controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+#endif
+    }
+    void traySingleWaitsAndDoubleOpensEmptyWithoutCapture() {
+#ifdef Q_OS_MACOS
+        QSKIP("Cocoa keeps its native menu; configurable clicks are unavailable.");
+#else
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        StartupFlowTestAccess::holdCapture(controller);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        auto editor = editorOf(controller);
+        QVERIFY(tray && editor);
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        QVERIFY(!controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QTRY_VERIFY(editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        QTest::qWait(QApplication::doubleClickInterval() + 50);
+        QVERIFY(!controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        editor->hide();
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool(),
+                                 QApplication::doubleClickInterval() + 1000);
+#endif
+    }
+    void traySingleCoalescesAndExplicitActionsCancelWaiting() {
+#ifdef Q_OS_MACOS
+        QSKIP("Cocoa keeps the native menu.");
+#else
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        int captures = 0;
+        StartupFlowTestAccess::countCaptures(controller, captures);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        auto editor = editorOf(controller);
+        for (int i = 0; i < 3; ++i) emit tray->activated(QSystemTrayIcon::Trigger);
+        QCOMPARE(captures, 0);
+        QTRY_COMPARE_WITH_TIMEOUT(captures, 1, QApplication::doubleClickInterval() + 1000);
+        StartupFlowTestAccess::setCapture(controller, false);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QCOMPARE(captures, 1);
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        emit tray->activated(QSystemTrayIcon::Context);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QCOMPARE(captures, 1);
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        editor->findChild<QAction *>("trayAnnotate")->trigger();
+        QTRY_VERIFY(editor->isVisible());
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QCOMPARE(captures, 1);
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        auto shortcut = controller.findChild<GlobalShortcut *>("captureShortcut");
+        QVERIFY(QMetaObject::invokeMethod(shortcut, "triggered", Qt::DirectConnection));
+        QCOMPARE(captures, 2); // Explicit shortcut does not wait.
+        StartupFlowTestAccess::setCapture(controller, false);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QCOMPARE(captures, 2);
+        editor->hide();
+#endif
+    }
+    void trayActionsCanBeSwappedAndDisabled() {
+#ifdef Q_OS_MACOS
+        QSKIP("Cocoa keeps the native menu.");
+#else
+        QTemporaryDir directory;
+        auto settings = quietSettings();
+        settings.traySingleClick = "annotate";
+        settings.trayDoubleClick = "capture";
+        Controller controller(nullptr, settings, directory.filePath("settings.ini"));
+        int captures = 0;
+        StartupFlowTestAccess::countCaptures(controller, captures);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        auto editor = editorOf(controller);
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        QTRY_VERIFY_WITH_TIMEOUT(editor->isVisible(), QApplication::doubleClickInterval() + 1000);
+        QCOMPARE(captures, 0);
+        editor->hide();
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QCOMPARE(captures, 1);
+        StartupFlowTestAccess::setCapture(controller, false);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QVERIFY(!editor->isVisible());
+        settings.traySingleClick = settings.trayDoubleClick = "none";
+        Controller disabled(nullptr, settings, directory.filePath("disabled.ini"));
+        auto disabledTray = disabled.findChild<QSystemTrayIcon *>("edithereTray");
+        emit disabledTray->activated(QSystemTrayIcon::Trigger);
+        emit disabledTray->activated(QSystemTrayIcon::DoubleClick);
+        emit disabledTray->activated(QSystemTrayIcon::Trigger);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QVERIFY(!editorOf(disabled)->isVisible());
+        QVERIFY(!disabled.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+#endif
+    }
+    void pendingTrayClickCannotOutliveAModalDialog() {
+#ifdef Q_OS_MACOS
+        QSKIP("Cocoa keeps the native menu.");
+#else
+        QTemporaryDir directory;
+        auto settings = quietSettings(); settings.traySingleClick = "annotate";
+        Controller controller(nullptr, settings, directory.filePath("settings.ini"));
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        auto editor = editorOf(controller);
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        QDialog modal(editor); modal.setModal(true); modal.show();
+        QTRY_COMPARE(QApplication::activeModalWidget(), &modal);
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QVERIFY(!editor->isVisible());
+        modal.reject();
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QVERIFY(!editor->isVisible());
+#endif
+    }
+    void trayShowPreservesDocumentAndShowsEmptyWithoutCapture() {
+#ifdef Q_OS_MACOS
+        QSKIP("Cocoa keeps the native menu.");
+#else
+        QTemporaryDir directory;
+        auto settings = quietSettings();
+        settings.trayDoubleClick = "show";
+        Controller controller(nullptr, settings, directory.filePath("settings.ini"));
+        int captures = 0;
+        StartupFlowTestAccess::countCaptures(controller, captures);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        auto editor = editorOf(controller);
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QVERIFY(editor->isVisible());
+        QVERIFY(!editor->hasDocument());
+        QImage picture(120, 80, QImage::Format_RGB32); picture.fill(Qt::blue);
+        auto document = fromImage(picture, "file", "保留当前文档"); document.dirty = true;
+        editor->setDocument(document); editor->hide();
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QVERIFY(editor->isVisible());
+        QCOMPARE(editor->document().id, document.id);
+        QCOMPARE(editor->document().png, document.png);
+        QVERIFY(editor->document().dirty);
+        QCOMPARE(captures, 0);
+        editor->hide();
+#endif
+    }
+    void windowsNativeTrayDoubleReleaseAndThirdClick() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows") QSKIP("Requires native Windows Qt tray backend.");
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        int captures = 0;
+        StartupFlowTestAccess::countCaptures(controller, captures);
+        HWND window = nullptr;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND candidate, LPARAM out) -> BOOL {
+            wchar_t title[64]{}; GetWindowTextW(candidate, title, 64);
+            if (QString::fromWCharArray(title) == "QTrayIconMessageWindow") {
+                *reinterpret_cast<HWND *>(out) = candidate; return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&window));
+        QVERIFY(window);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        QSignalSpy activations(tray, &QSystemTrayIcon::activated);
+        // Deliver shell notifications through Qt's real HWND and native WndProc,
+        // not synthetic activated signals. ID 0 and WM_APP+101 are Qt 6.8.3's contract.
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(NIN_SELECT, 0));
+        QCOMPARE(captures, 0);
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(WM_LBUTTONDBLCLK, 0));
+        QVERIFY(editorOf(controller)->isVisible());
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(NIN_SELECT, 0));
+        QCOMPARE(activations.count(), 2); // Qt consumes second release.
+        QTest::qWait(QApplication::doubleClickInterval() + 30);
+        QCOMPARE(captures, 0);
+        editorOf(controller)->hide();
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(NIN_SELECT, 0));
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(WM_LBUTTONDBLCLK, 0));
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(NIN_SELECT, 0));
+        SendMessageW(window, WM_APP + 101, 0, MAKELPARAM(NIN_SELECT, 0));
+        QCOMPARE(activations.count(), 5); // Third click is independent, even immediately after double.
+        QTRY_COMPARE_WITH_TIMEOUT(captures, 1, QApplication::doubleClickInterval() + 1000);
+#else
+        QSKIP("Windows-only native shell message test.");
+#endif
+    }
+    void trayOpenUsesTheExistingFilePicker() {
+#ifdef Q_OS_MACOS
+        QSKIP("Cocoa uses explicit native menu actions.");
+#else
+        QTemporaryDir directory;
+        const auto input = directory.filePath("tray-input.png");
+        QImage picture(120, 80, QImage::Format_RGB32); picture.fill(Qt::blue);
+        QVERIFY(picture.save(input));
+        auto settings = quietSettings(); settings.trayDoubleClick = "open";
+        Controller controller(nullptr, settings, directory.filePath("settings.ini"));
+        int captures = 0;
+        StartupFlowTestAccess::countCaptures(controller, captures);
+        bool picked = false;
+        QTimer chooser;
+        connect(&chooser, &QTimer::timeout, &controller, [&] {
+            if (auto dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                picked = true;
+                dialog->selectFile(input);
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            }
+        });
+        chooser.start(10);
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        emit tray->activated(QSystemTrayIcon::Trigger);
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QTRY_VERIFY(editorOf(controller)->hasDocument());
+        QVERIFY(picked);
+        QCOMPARE(captures, 0);
+        QCOMPARE(editorOf(controller)->document().image.size(), picture.size());
+        editorOf(controller)->hide();
+#endif
+    }
+    void openingFromTrayDoesNotInterruptCapture() {
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        StartupFlowTestAccess::holdCapture(controller);
+        auto editor = editorOf(controller);
+        auto open = editor ? editor->findChild<QAction *>("trayOpen") : nullptr;
+        QVERIFY(editor && open);
+        controller.capture();
+        QVERIFY(controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        bool dialogOpened = false;
+        QTimer closeUnexpectedDialog;
+        closeUnexpectedDialog.setInterval(10);
+        connect(&closeUnexpectedDialog, &QTimer::timeout, [&] {
+            for (auto widget : QApplication::topLevelWidgets())
+                if (auto dialog = qobject_cast<QFileDialog *>(widget)) {
+                    dialogOpened = true;
+                    dialog->reject();
+                }
+        });
+        closeUnexpectedDialog.start();
+        open->trigger();
+        QTest::qWait(50);
+        QVERIFY(!dialogOpened);
+        QVERIFY(controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        QVERIFY(!editor->isVisible());
+    }
+    void interactiveAgentCapture_data() {
+        QTest::addColumn<QString>("action");
+        for (const auto *action : {"finish", "close", "escape", "right-click", "copy", "pin", "save", "cancel-save", "save-timeout"}) {
+            QTest::newRow(action) << QString::fromLatin1(action);
+        }
+    }
+    void interactiveAgentCapture() {
+        if (QGuiApplication::platformName() != "offscreen") QSKIP("Uses an isolated test desktop.");
+        QFETCH(QString, action);
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        auto settings = quietSettings();
+        const auto output = fixture.filePath("feedback.json");
+        const auto png = fixture.filePath("capture.png");
+        int reads = 0;
+        Controller controller(nullptr, settings, fixture.filePath("settings.ini"));
+        ScreenFrame frame;
+        frame.image = QImage(640, 480, QImage::Format_RGB32);
+        frame.image.fill(Qt::blue);
+        frame.logicalGeometry = frame.nativeGeometry = frame.image.rect();
+        frame.nativePixels = true;
+        StartupFlowTestAccess::captureFixture(controller, frame, reads);
+        auto *editor = editorOf(controller);
+        QVERIFY(editor);
+        QSignalSpy finished(&controller, &Controller::agentSessionFinished);
+        const auto session = controller.handleAgentRequest({{"command", "capture"}, {"annotate", true},
+            {"imageMode", "none"}, {"output", output}, {"pageContext", "Interactive page"},
+            {"timeout", action == "save-timeout" ? 1 : 1800}});
+        QVERIFY(session["pending"].toBool());
+        QTRY_VERIFY(StartupFlowTestAccess::overlay(controller));
+        QCOMPARE(reads, 1);
+        auto *overlay = StartupFlowTestAccess::overlay(controller);
+        if (action == "finish") {
+            emit editor->captureRequested();
+            QCOMPARE(StartupFlowTestAccess::overlay(controller), overlay);
+            QCOMPARE(finished.size(), 0);
+        }
+        if (action == "right-click") {
+            QTest::mouseClick(overlay, Qt::RightButton, Qt::NoModifier, QPoint(20, 20));
+        } else if (action == "escape") {
+            QTest::keyClick(overlay, Qt::Key_Escape);
+        } else {
+            const QPoint start(20, 20), end(95, 90);
+            QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, start);
+            QMouseEvent drag(QEvent::MouseMove, end, overlay->mapToGlobal(end), Qt::NoButton,
+                             Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(overlay, &drag);
+            QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier, end);
+            QCOMPARE(overlay->selection(), dragRect(start, end, frame.image.size()));
+            if (action == "copy") {
+                QTest::keyClick(overlay, Qt::Key_C, Qt::ControlModifier);
+                QVERIFY(!QApplication::clipboard()->image().isNull());
+            } else if (action == "pin") {
+                QTest::keyClick(overlay, Qt::Key_T, Qt::ControlModifier);
+            } else if (action == "save" || action == "cancel-save" || action == "save-timeout") {
+                QTimer::singleShot(action == "save-timeout" ? 1150 : 0, &controller, [&] {
+                    if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                        if (action == "save") {
+                            dialog->selectFile(png);
+                            QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+                        } else {
+                            dialog->reject();
+                        }
+                    }
+                });
+                QTest::keyClick(overlay, Qt::Key_S, Qt::ControlModifier);
+                QCOMPARE(QFileInfo::exists(png), action == "save");
+                if (action == "cancel-save") {
+                    QCOMPARE(StartupFlowTestAccess::overlay(controller), overlay);
+                    QVERIFY(controller.handleAgentRequest({{"command", "status"}})["agentSession"].toBool());
+                    QCOMPARE(finished.size(), 0);
+                    QTest::keyClick(overlay, Qt::Key_Escape);
+                }
+            } else {
+                QTest::keyClick(overlay, Qt::Key_Return);
+                QVERIFY(editor->findChild<QPushButton *>("agentFinish")->isVisible());
+                QCOMPARE(editor->document().capture["page"].toString(), QString("Interactive page"));
+                QVERIFY(controller.handleAgentRequest({{"command", "status"}})["agentSession"].toBool());
+                if (action == "finish") editor->findChild<QPushButton *>("agentFinish")->click();
+                else editor->close();
+            }
+        }
+        QVERIFY(!StartupFlowTestAccess::overlay(controller));
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.first()[0].toString(), session["session"].toString());
+        const int expectedExit = action == "finish" ? 0 : action == "save-timeout" ? 7 : 6;
+        QCOMPARE(agentExitCode(finished.first()[1].toJsonObject()), expectedExit);
+        QVERIFY(!controller.handleAgentRequest({{"command", "status"}})["agentSession"].toBool());
+        QCOMPARE(QFileInfo::exists(output), action == "finish");
+        if (action == "finish") {
+            QFile feedback(output);
+            QVERIFY(feedback.open(QIODevice::ReadOnly));
+            const auto capture = QJsonDocument::fromJson(feedback.readAll()).object()["capture"].toObject();
+            QCOMPARE(capture["page"].toString(), QString("Interactive page"));
+            QCOMPARE(capture["pageSource"].toString(), QString("agent"));
+        }
+    }
+
+    void windowsCaptureHandsSelectionToLiveWorkbench() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows" || !WebView2Host::runtimeAvailable())
+            QSKIP("Requires the native Windows platform and WebView2 Runtime");
+
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        const char profileSetting[] = "WEBVIEW2_USER_DATA_FOLDER";
+        const auto originalProfile = qgetenv(profileSetting);
+        QVERIFY(qputenv(profileSetting, fixture.filePath("profile").toLocal8Bit()));
+        const auto restoreProfile = qScopeGuard([&] {
+            if (originalProfile.isNull()) qunsetenv(profileSetting);
+            else qputenv(profileSetting, originalProfile);
+        });
+
+        class HideTestWindows final : public QObject {
+            bool eventFilter(QObject *object, QEvent *event) override {
+                if (event->type() == QEvent::Polish || event->type() == QEvent::Show) {
+                    auto *widget = qobject_cast<QWidget *>(object);
+                    if (widget && widget->isWindow()) widget->setAttribute(Qt::WA_DontShowOnScreen);
+                }
+                return false;
+            }
+        } hideTestWindows;
+        qApp->installEventFilter(&hideTestWindows);
+
+        auto settings = quietSettings();
+        settings.shortcuts["capture"] = QKeySequence("Ctrl+Alt+Shift+F16", QKeySequence::PortableText);
+        settings.autoSyncSkills = false;
+        int reads = 0;
+        Controller controller(nullptr, settings, fixture.filePath("settings.ini"));
+        const auto *shortcut = controller.findChild<GlobalShortcut *>("captureShortcut");
+        auto *editor = editorOf(controller);
+        QVERIFY(shortcut && editor);
+        auto *trayCapture = editor->findChild<QAction *>("trayCapture");
+        QVERIFY(trayCapture);
+
+        ScreenFrame frame;
+        frame.image = QImage(640, 480, QImage::Format_RGB32);
+        frame.image.fill(QColor("#184b76"));
+        frame.image.setPixelColor(47, 41, QColor("#ffc35f"));
+        frame.logicalGeometry = frame.nativeGeometry = frame.image.rect();
+        frame.nativePixels = true;
+        StartupFlowTestAccess::captureFixture(controller, frame, reads);
+
+        trayCapture->trigger();
+        auto *overlay = StartupFlowTestAccess::overlay(controller);
+        QVERIFY(overlay && overlay->testAttribute(Qt::WA_DontShowOnScreen));
+        trayCapture->trigger();
+        QCOMPARE(reads, 1);
+        QTest::keyClick(overlay, Qt::Key_Escape);
+        QVERIFY(!StartupFlowTestAccess::overlay(controller));
+        QVERIFY(!StartupFlowTestAccess::workbench(controller));
+
+        QVERIFY(StartupFlowTestAccess::postHotkey(*shortcut, VK_F16));
+        QTRY_COMPARE_WITH_TIMEOUT(reads, 2, 2000);
+        overlay = StartupFlowTestAccess::overlay(controller);
+        QVERIFY(overlay);
+        const QPoint start(32, 32), end(190, 146);
+        QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, start);
+        QMouseEvent drag(QEvent::MouseMove, end, overlay->mapToGlobal(end), Qt::NoButton,
+                         Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(overlay, &drag);
+        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier, end);
+        const QRect selection = overlay->selection();
+        QCOMPARE(selection, dragRect(start, end, frame.image.size()));
+        QVERIFY(!StartupFlowTestAccess::workbench(controller));
+        QTest::keyClick(overlay, Qt::Key_Return);
+
+        auto *workbench = StartupFlowTestAccess::workbench(controller);
+        QVERIFY(workbench && workbench->testAttribute(Qt::WA_DontShowOnScreen));
+        QVERIFY(workbench->hasDocument());
+        QVERIFY(!StartupFlowTestAccess::overlay(controller));
+        auto *host = workbench->findChild<WebView2Host *>();
+        QVERIFY(host);
+        QJsonObject page;
+        QEventLoop loop;
+        connect(host, &WebView2Host::failed, &loop, &QEventLoop::quit);
+        connect(host, &WebView2Host::messageReceived, &loop, [&](const QJsonObject &message) {
+            const auto method = message.value("method").toString();
+            if (method == "ai.getState") {
+                host->postJsonMessage({{"type", "event"}, {"event", "workspace.requestSnapshot"},
+                                       {"data", QJsonObject{{"request", "capture-flow"}}}});
+            } else if (method == "workspace.snapshot") {
+                const auto params = message.value("params").toObject();
+                if (params.value("request").toString() == "capture-flow") {
+                    const auto pages = params.value("payload").toObject().value("pages").toArray();
+                    if (pages.size() == 1) page = pages.first().toObject();
+                    loop.quit();
+                }
+            }
+        });
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        loop.exec();
+        QVERIFY2(!page.isEmpty(), "The workbench did not return the captured page through its JS bridge");
+        QCOMPARE(page.value("width").toInt(), selection.width());
+        QCOMPARE(page.value("height").toInt(), selection.height());
+
+        const QUrl imageUrl(page.value("imageUrl").toString());
+        QCOMPARE(imageUrl.host(), QStringLiteral("127.0.0.1"));
+        QNetworkAccessManager network;
+        auto *reply = network.get(QNetworkRequest(imageUrl));
+        QEventLoop download;
+        connect(reply, &QNetworkReply::finished, &download, &QEventLoop::quit);
+        QTimer::singleShot(3000, &download, &QEventLoop::quit);
+        if (!reply->isFinished()) download.exec();
+        QVERIFY(reply->isFinished());
+        QCOMPARE(reply->error(), QNetworkReply::NoError);
+        auto painted = QImage::fromData(reply->readAll(), "PNG");
+        QCOMPARE(painted.size(), selection.size());
+        QCOMPARE(painted.pixelColor(QPoint(47, 41) - selection.topLeft()), QColor("#ffc35f"));
+
+        bool hiddenAtCapture = false;
+        StartupFlowTestAccess::checkHiddenAtCapture(controller, hiddenAtCapture);
+        trayCapture->trigger();
+        QVERIFY(hiddenAtCapture);
+        overlay = StartupFlowTestAccess::overlay(controller);
+        QVERIFY(overlay);
+        QTest::keyClick(overlay, Qt::Key_Escape);
+        QCOMPARE(reads, 3);
+        QVERIFY(!StartupFlowTestAccess::overlay(controller));
+        QVERIFY(workbench->isVisible() && workbench->hasDocument());
+
+        QVERIFY(!workbench->hasUnsavedChanges());
+        workbench->close();
+        QVERIFY(!workbench->isVisible());
+        const auto closedStatus = controller.handleAgentRequest({{"command", "status"}});
+        QVERIFY(!closedStatus.value("hasDocument").toBool());
+        QVERIFY(!closedStatus.value("dirty").toBool());
+
+        const auto captureOutput = fixture.filePath("screen-feedback.json");
+        QSignalSpy captureFinished(&controller, &Controller::agentSessionFinished);
+        const auto capture = controller.handleAgentRequest({{"command", "capture"}, {"annotate", true},
+            {"output", captureOutput}, {"pageContext", "AI capture page"}});
+        QVERIFY(capture["pending"].toBool());
+        QTRY_VERIFY(StartupFlowTestAccess::overlay(controller));
+        overlay = StartupFlowTestAccess::overlay(controller);
+        QTest::mousePress(overlay, Qt::LeftButton, Qt::NoModifier, start);
+        QMouseEvent agentDrag(QEvent::MouseMove, end, overlay->mapToGlobal(end), Qt::NoButton,
+                              Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(overlay, &agentDrag);
+        QTest::mouseRelease(overlay, Qt::LeftButton, Qt::NoModifier, end);
+        QTest::keyClick(overlay, Qt::Key_Return);
+        QVERIFY(workbench->isAgentSessionActive());
+        StartupFlowTestAccess::rpc(*workbench, "agent.complete",
+                                   {{"payload", StartupFlowTestAccess::snapshot(*workbench)}});
+        QCOMPARE(captureFinished.size(), 1);
+        QCOMPARE(captureFinished.first()[0].toString(), capture["session"].toString());
+        QCOMPARE(agentExitCode(captureFinished.first()[1].toJsonObject()), 0);
+        QCOMPARE(loadDocument(captureOutput).capture["page"].toString(), QString("AI capture page"));
+        QVERIFY(!workbench->isAgentSessionActive());
+
+        const auto input = fixture.filePath("review.png");
+        QVERIFY(painted.save(input));
+        QVERIFY(controller.handleAgentRequest({{"command", "open"}, {"input", input}}).value("ok").toBool());
+        QVERIFY(workbench->hasDocument() && !workbench->hasUnsavedChanges());
+        QJsonObject annotate{{"protocol", 1}, {"command", "annotate"}, {"input", input},
+                             {"output", fixture.filePath("feedback.json")}, {"timeout", 1}};
+        QSignalSpy finished(&controller, &Controller::agentSessionFinished);
+        QVERIFY(controller.handleAgentRequest(annotate).value("pending").toBool());
+        QVERIFY(workbench->isAgentSessionActive());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 2500);
+        QCOMPARE(agentExitCode(finished[0][1].toJsonObject()), 7);
+        QVERIFY(workbench->hasDocument() && !workbench->isAgentSessionActive());
+
+        const auto token = randomIpcToken();
+        AgentServer server(controller, token);
+        const auto socketName = "eh-" + uniqueId();
+        QVERIFY(server.listen(socketName));
+        QLocalSocket client;
+        client.connectToServer(socketName);
+        QVERIFY(client.waitForConnected(1000));
+        annotate["token"] = QString::fromLatin1(token);
+        annotate["timeout"] = 60;
+        client.write(encodeAgentMessage(annotate));
+        client.flush();
+        QTRY_VERIFY(workbench->isAgentSessionActive());
+        client.abort();
+        QTRY_COMPARE(finished.size(), 2);
+        QCOMPARE(agentExitCode(finished[1][1].toJsonObject()), 6);
+        QVERIFY(workbench->hasDocument() && !workbench->isAgentSessionActive());
+
+        frame.selectionComplete = true;
+        StartupFlowTestAccess::captureFixture(controller, frame, reads);
+        const auto abortedOutput = fixture.filePath("aborted-feedback.json");
+        const QJsonObject retry{{"command", "capture"}, {"annotate", true}, {"output", abortedOutput}};
+        QVERIFY(controller.handleAgentRequest(retry)["pending"].toBool());
+        QTRY_VERIFY(workbench->isAgentSessionActive());
+        QTimer::singleShot(0, workbench, [] {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                dialog->button(QMessageBox::Yes)->click();
+        });
+        workbench->close();
+        QCOMPARE(finished.size(), 3);
+        QCOMPARE(agentExitCode(finished[2][1].toJsonObject()), 6);
+        QVERIFY(!workbench->isAgentSessionActive());
+
+        QVERIFY(controller.handleAgentRequest(retry)["pending"].toBool());
+        QTRY_VERIFY(workbench->isAgentSessionActive());
+        emit workbench->webviewFailed("Test WebView2 failure");
+        QCOMPARE(finished.size(), 4);
+        QCOMPARE(finished[3][1].toJsonObject()["error"].toObject()["code"].toString(), QString("capture_failed"));
+        QVERIFY(!controller.handleAgentRequest({{"command", "status"}})["agentSession"].toBool());
+        QVERIFY(!QFileInfo::exists(abortedOutput));
+#else
+        QSKIP("Requires the native Windows platform and WebView2 Runtime");
+#endif
+    }
+    void workbenchConstructionDoesNotStartCredentialReads() {
+        if (QGuiApplication::platformName() != "offscreen") QSKIP("Runs against the offscreen platform.");
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        const auto existingChildren = qApp->children();
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        for (auto *child : qApp->children()) {
+            if (!existingChildren.contains(child))
+                QVERIFY(!child->inherits("QKeychain::ReadPasswordJob"));
+        }
+    }
+
+    void imageRpcResultCarriesOptionalErrorCode() {
+        const QJsonObject data{{"pasted", true}};
+        const auto success = StartupFlowTestAccess::rpcResult(true, data, "unused", "unused");
+        QCOMPARE(success, (QJsonObject{{"type", "rpcResult"}, {"id", 12}, {"ok", true}, {"data", data}}));
+        const auto failure = StartupFlowTestAccess::rpcResult(false, data, "unreadable", "image_unreadable");
+        QCOMPARE(failure, (QJsonObject{{"type", "rpcResult"}, {"id", 12}, {"ok", false},
+                                      {"error", "unreadable"}, {"errorCode", "image_unreadable"}}));
+        QVERIFY(!StartupFlowTestAccess::rpcResult(false, {}, "other error", {}).contains("errorCode"));
+    }
+
+    void invalidAgentSubmissionKeepsSessionAndDraftCanBeSaved() {
+        if (QGuiApplication::platformName() != "offscreen") QSKIP("Uses an isolated file dialog.");
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        QVERIFY(diagnostics::start({fixture.filePath("logs")}));
+        const auto stopLogs = qScopeGuard([] { diagnostics::stop(); });
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        QImage image(160, 100, QImage::Format_RGB32);
+        image.fill(Qt::blue);
+        window.openCapturedDocument(fromImage(image, "file", "Private page name"));
+        window.openCapturedDocument(fromImage(image, "file", "Second private page name"));
+        const auto &pages = StartupFlowTestAccess::pages(window);
+        const auto output = fixture.filePath("feedback.json");
+        window.setAgentSession(true, output, {}, {}, "test-validation-session");
+        QSignalSpy completed(&window, &B2Window::agentSessionCompleted);
+        QJsonObject response;
+        StartupFlowTestAccess::observeRpcResult(window, response);
+
+        const QJsonObject rect{{"x1", 2}, {"y1", 2}, {"x2", 50}, {"y2", 40}};
+        QJsonObject first{{"id", "private-note-id"}, {"kind", "region"}, {"number", 4},
+                          {"rect", rect}, {"text", "first text"}};
+        QJsonObject second{{"id", "private-note-id"}, {"kind", "region"}, {"number", 12},
+                           {"rect", rect}, {"text", ""}};
+        QJsonArray parsedPages{
+            QJsonObject{{"id", pages[0].id}, {"annotations", QJsonArray{first}}},
+            QJsonObject{{"id", pages[1].id}, {"annotations", QJsonArray{second}}},
+        };
+        const auto call = [&](const QString &method) {
+            StartupFlowTestAccess::rpc(window, method, {{"payload", QJsonObject{{"pages", parsedPages}}}});
+        };
+        call("agent.complete");
+        QCOMPARE(response["ok"].toBool(), false);
+        QCOMPARE(response["errorCode"].toString(), "validation_failed");
+        const auto issues = response["errorDetails"].toObject()["issues"].toArray();
+        QCOMPARE(issues.size(), 1);
+        const auto issue = issues.first().toObject();
+        QCOMPARE(issue["reason"].toString(), "empty_text");
+        QCOMPARE(issue["pageId"].toString(), pages[1].id);
+        QCOMPARE(issue["pageIndex"].toInt(), 2);
+        QCOMPARE(issue["noteNumber"].toInt(), 12);
+        QCOMPARE(issue["noteIndex"].toInt(), 1);
+        QCOMPARE(issue["noteId"].toString(), "private-note-id");
+        QVERIFY(!QFileInfo::exists(output));
+        QVERIFY(completed.isEmpty());
+
+        QFile log(diagnostics::logFiles().last());
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QByteArray failure;
+        while (!log.atEnd()) {
+            const auto line = log.readLine();
+            if (line.contains("b2.agent_complete_failed")) failure = line;
+        }
+        QVERIFY(!failure.isEmpty());
+        QVERIFY(!failure.contains("private-note-id"));
+        QVERIFY(!failure.contains("private page name"));
+        QVERIFY(!failure.contains("first text"));
+        QVERIFY(!failure.contains("[redacted]"));
+        const auto fields = QJsonDocument::fromJson(failure).object()["fields"].toObject();
+        QCOMPARE(fields["session"].toString(), "test-validation-session");
+        QCOMPARE(fields["pageIndex"].toInt(), 2);
+        QCOMPARE(fields["actual"].toInt(-1), 0);
+        QCOMPARE(fields["expected"].toString(), "non_empty");
+
+        QJsonObject malformed{{"id", ""}, {"kind", "region"}, {"number", 15}, {"text", "Malformed box"}};
+        QJsonObject duplicate = first;
+        duplicate["number"] = 16;
+        QJsonArray malformedPages = parsedPages;
+        malformedPages[1] = QJsonObject{{"id", pages[1].id},
+            {"annotations", QJsonArray{malformed, first, duplicate}}};
+        const auto originalPages = parsedPages;
+        parsedPages = malformedPages;
+        for (const auto &method : {"clipboard.copyJsonText", "clipboard.copyFeedbackBundle", "file.saveText"}) {
+            call(QString::fromLatin1(method));
+            QCOMPARE(response["errorCode"].toString(), "validation_failed");
+            const auto rejected = response["errorDetails"].toObject()["issues"].toArray();
+            QCOMPARE(rejected.size(), 3);
+            QCOMPARE(rejected[0].toObject()["reason"].toString(), "empty_id");
+            QCOMPARE(rejected[1].toObject()["reason"].toString(), "invalid_geometry");
+            QCOMPARE(rejected[2].toObject()["reason"].toString(), "duplicate_id");
+            QCOMPARE(rejected[2].toObject()["noteIndex"].toInt(), 3);
+            QCOMPARE(rejected[2].toObject()["noteNumber"].toInt(), 16);
+        }
+        parsedPages = originalPages;
+
+        const auto saveDraft = [&](const QString &selected) {
+            QTimer::singleShot(0, &window, [&] {
+                auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                if (!dialog) return;
+                dialog->selectFile(selected);
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            });
+            StartupFlowTestAccess::rpc(window, "file.saveText",
+                {{"defaultName", "edithere-draft.json"}, {"text", "{\"schemaVersion\":\"edithere-draft-snapshot-1\"}"}});
+        };
+        saveDraft(output);
+        QCOMPARE(response["ok"].toBool(), false);
+        QVERIFY(!QFileInfo::exists(output));
+        const auto draft = fixture.filePath("draft.json");
+        saveDraft(draft);
+        QVERIFY(response["data"].toObject()["saved"].toBool());
+        QVERIFY(QFileInfo::exists(draft));
+        QVERIFY(completed.isEmpty());
+
+        second["text"] = "Corrected text";
+        parsedPages[1] = QJsonObject{{"id", pages[1].id}, {"annotations", QJsonArray{second}}};
+        call("agent.complete");
+        QCOMPARE(response["ok"].toBool(), true);
+        QCOMPARE(completed.size(), 1);
+        QFile result(output);
+        QVERIFY(result.open(QIODevice::ReadOnly));
+        const auto feedback = QJsonDocument::fromJson(result.readAll()).object();
+        QCOMPARE(feedback["schemaVersion"].toString(), QString(ImageSetFeedbackVersion));
+        QCOMPARE(feedback["pages"].toArray().size(), 2);
+        call("agent.complete");
+        QCOMPARE(response["ok"].toBool(), false);
+        QCOMPARE(completed.size(), 1);
+    }
+
+    void workbenchImportsClipboardFormatsAndDroppedImageBytes() {
+        if (QGuiApplication::platformName() != "offscreen") QSKIP("Uses an isolated test clipboard.");
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        const auto &pages = StartupFlowTestAccess::pages(window);
+        auto *clipboard = QGuiApplication::clipboard();
+        QImage image(56, 42, QImage::Format_RGB32);
+        image.fill(QColor("#613847"));
+
+        clipboard->setImage(image);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(pages.size(), 1);
+
+        auto *png = new QMimeData;
+        png->setData("image/png", encodePng(image));
+        clipboard->setMimeData(png);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(pages.size(), 2);
+
+        const auto path = fixture.filePath("微信文件.png");
+        QVERIFY(image.save(path));
+        auto *files = new QMimeData;
+        files->setData("image/png", QByteArray("not a PNG"));
+        files->setUrls({QUrl("https://example.invalid/never-fetch.png"), QUrl::fromLocalFile(path)});
+        clipboard->setMimeData(files);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(pages.size(), 3);
+        QCOMPARE(pages.last().name, QString("微信文件"));
+
+        const auto pngBytes = encodePng(image);
+        const auto encoded = QString::fromLatin1(pngBytes.toBase64());
+        StartupFlowTestAccess::rpc(window, "clipboard.copyImage", {{"pngBase64", encoded}});
+        QCOMPARE(clipboard->mimeData()->data("image/png"), pngBytes);
+        QVERIFY(!clipboard->image().isNull());
+        StartupFlowTestAccess::rpc(window, "image.import", {{"base64", encoded}, {"name", "拖入图片.jpg"}});
+        QCOMPARE(pages.size(), 4);
+        QCOMPARE(pages.last().name, QString("拖入图片"));
+        for (const auto &page : pages) {
+            QCOMPARE(page.document.image.size(), image.size());
+            QCOMPARE(page.document.image.pixelColor(20, 20), image.pixelColor(20, 20));
+        }
+
+        clipboard->setText("just text");
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        StartupFlowTestAccess::rpc(window, "image.import", {{"base64", "invalid!"}, {"name", "bad.png"}});
+        QCOMPARE(pages.size(), 4);
+        QImage tall(1, 32768, QImage::Format_RGB32);
+        tall.fill(Qt::blue);
+        StartupFlowTestAccess::rpc(window, "image.import", {
+            {"base64", QString::fromLatin1(encodePng(tall).toBase64())}, {"name", "too-tall.png"}});
+        QCOMPARE(pages.size(), 4);
+
+        const auto jpegPath = fixture.filePath("clipboard.jpg");
+        QVERIFY(image.save(jpegPath, "JPEG"));
+        QFile jpeg(jpegPath);
+        QVERIFY(jpeg.open(QIODevice::ReadOnly));
+        const auto jpegBytes = jpeg.readAll();
+        for (const QString &format : QStringList{
+                 "PNG", "application/x-qt-windows-mime;value=\"PNG\"",
+                 "JFIF", "application/x-qt-windows-mime;value=\"JFIF\""}) {
+            const auto count = pages.size();
+            auto *data = new QMimeData;
+            data->setData(format, format.contains("JFIF") ? jpegBytes : pngBytes);
+            clipboard->setMimeData(data);
+            QVERIFY(clipboard->image().isNull());
+            StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+            QCOMPARE(pages.size(), count + 1);
+            QCOMPARE(pages.last().document.image.size(), image.size());
+        }
+        auto *alternate = new QMimeData;
+        alternate->setData("image/png", QByteArray("broken PNG"));
+        alternate->setData("image/jpeg", jpegBytes);
+        clipboard->setMimeData(alternate);
+        const auto beforeAlternate = pages.size();
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(pages.size(), beforeAlternate + 1);
+        QCOMPARE(pages.last().document.image.size(), image.size());
+        QCOMPARE(pages.last().name, QString("Clipboard 7"));
+        QCOMPARE(pages.last().document.title, pages.last().name);
+
+        auto *remote = new QMimeData;
+        remote->setUrls({QUrl("https://example.invalid/not-local.png")});
+        clipboard->setMimeData(remote);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(pages.size(), beforeAlternate + 1);
+        auto *broken = new QMimeData;
+        broken->setData("image/png", QByteArray("broken PNG"));
+        clipboard->setMimeData(broken);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(pages.size(), beforeAlternate + 1);
+
+        class SyntheticImageMime : public QMimeData {
+        public:
+            explicit SyntheticImageMime(const QImage &image) { setImageData(image); }
+            mutable int imageReads = 0;
+        protected:
+            QVariant retrieveData(const QString &format, QMetaType type) const override {
+                if (format == "application/x-qt-image") ++imageReads;
+                return QMimeData::retrieveData(format, type);
+            }
+        };
+
+        auto *fileLimited = new SyntheticImageMime(image);
+        auto padded = pngBytes;
+        padded.resize(MaxImageFileBytes + 1, '\0');
+        fileLimited->setData("image/png", padded);
+        clipboard->setMimeData(fileLimited);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(fileLimited->imageReads, 0);
+        QCOMPARE(pages.size(), beforeAlternate + 1);
+        std::exception_ptr failure;
+        QVERIFY(readMimeImage(*fileLimited, failure).isNull());
+        QVERIFY(failure);
+        try {
+            std::rethrow_exception(failure);
+        } catch (const ImageReadError &error) {
+            QCOMPARE(error.code(), QString("image_file_too_large"));
+        }
+
+        auto *sizeLimited = new SyntheticImageMime(image);
+        sizeLimited->setData("image/png", encodePng(tall));
+        clipboard->setMimeData(sizeLimited);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(sizeLimited->imageReads, 0);
+        QCOMPARE(pages.size(), beforeAlternate + 1);
+        QVERIFY(readMimeImage(*sizeLimited, failure).isNull());
+        QVERIFY(failure);
+        try {
+            std::rethrow_exception(failure);
+        } catch (const ImageReadError &error) {
+            QCOMPARE(error.code(), QString("image_dimensions_exceeded"));
+        }
+
+        sizeLimited->setData("PNG", pngBytes);
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(sizeLimited->imageReads, 0);
+        QCOMPARE(pages.size(), beforeAlternate + 2);
+        QCOMPARE(pages.last().document.image, image.convertToFormat(QImage::Format_ARGB32));
+
+        sizeLimited->removeFormat("PNG");
+        sizeLimited->setUrls({QUrl::fromLocalFile(path)});
+        StartupFlowTestAccess::rpc(window, "clipboard.pasteImage");
+        QCOMPARE(sizeLimited->imageReads, 0);
+        QCOMPARE(pages.size(), beforeAlternate + 3);
+        QCOMPARE(pages.last().name, QFileInfo(path).completeBaseName() + " 2");
+        clipboard->clear();
+    }
+
+    void workbenchExportCopiesTheAdvertisedPayloadAndPersistsDefault() {
+        if (QGuiApplication::platformName() != "offscreen") QSKIP("Uses an isolated test clipboard.");
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        const auto settingsPath = fixture.filePath("settings.ini");
+        auto settings = quietSettings();
+        settings.feedbackDir = fixture.path();
+        settings.imageExportMode = ImageExportMode::None;
+        B2Window window(settings, settingsPath);
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        QImage image(160, 100, QImage::Format_RGB32);
+        image.fill(QColor("#764611"));
+        window.openCapturedDocument(fromImage(image, "file", "Example.png"));
+        const auto &pages = StartupFlowTestAccess::pages(window);
+        const auto makePage = [](const QString &id) {
+            const QJsonObject note{{"id", "copy-note"}, {"kind", "point"}, {"text", "Copied comment"},
+                                   {"point", QJsonObject{{"x", 70}, {"y", 50}}}};
+            return QJsonObject{{"id", id}, {"annotations", QJsonArray{note}}};
+        };
+        const QJsonObject payload{{"pages", QJsonArray{makePage(pages.first().id)}}};
+        auto *clipboard = QGuiApplication::clipboard();
+        auto readJson = [](const QUrl &url) {
+            QFile file(url.toLocalFile());
+            return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject{};
+        };
+        clipboard->clear();
+        StartupFlowTestAccess::rpc(window, "clipboard.copyFeedbackBundle", {{"payload", payload}});
+        QVERIFY(clipboard->mimeData());
+        const auto singlePageUrls = clipboard->mimeData()->urls();
+        QCOMPARE(singlePageUrls.size(), 2);
+        const auto json = readJson(singlePageUrls.first());
+        QCOMPARE(json.value("objects").toArray().size(), 1);
+        const auto descriptor = json.value("image").toObject();
+        QCOMPARE(descriptor.value("mode").toString(), "file");
+        QCOMPARE(QFileInfo(singlePageUrls.last().toLocalFile()).fileName(), descriptor.value("file").toString());
+        QVERIFY(!descriptor.contains("preview"));
+        QCOMPARE(QImage(singlePageUrls.last().toLocalFile()).pixelColor(70, 50), image.pixelColor(70, 50));
+        StartupFlowTestAccess::rpc(window, "clipboard.copyJsonText", {{"payload", payload}});
+        QVERIFY(clipboard->mimeData() && !clipboard->mimeData()->hasUrls());
+        QCOMPARE(QJsonDocument::fromJson(clipboard->text().toUtf8()).object().value("image").toObject()
+                     .value("mode").toString(), "none");
+
+        window.openCapturedDocument(fromImage(image, "clipboard", "Second"));
+        const auto secondPage = makePage(pages.last().id);
+        const QJsonObject multiPage{{"pages", QJsonArray{makePage(pages.first().id), secondPage}}};
+        clipboard->clear();
+        StartupFlowTestAccess::rpc(window, "clipboard.copyFeedbackBundle", {{"payload", multiPage}});
+        QVERIFY(clipboard->mimeData());
+        const auto urls = clipboard->mimeData()->urls();
+        QCOMPARE(urls.size(), 3);
+        QCOMPARE(readJson(urls.first()).value("pages").toArray().size(), 2);
+        for (const auto &url : urls.sliced(1)) QCOMPARE(QImage(url.toLocalFile()).size(), image.size());
+
+        StartupFlowTestAccess::rpc(window, "clipboard.copyImage", {{"page", secondPage}});
+        const auto *annotated = clipboard->mimeData();
+        QVERIFY(annotated && annotated->hasImage() && !annotated->hasUrls() && !annotated->hasText());
+        auto expected = pages.last().document;
+        Note note;
+        note.isPoint = true;
+        note.point = QPoint(70, 50);
+        note.comment = "Copied comment";
+        expected.notes = {note};
+        QCOMPARE(annotated->data("image/png"), encodePng(previewImage(expected)));
+
+        QCOMPARE(loadSettings(settingsPath).workspaceExportAction, "annotated");
+        for (const auto *action : {"project", "text", "original", "annotated"}) {
+            StartupFlowTestAccess::rpc(window, "settings.save", {{"workspaceExportAction", action}});
+            QCOMPARE(loadSettings(settingsPath).workspaceExportAction, action);
+        }
+        StartupFlowTestAccess::rpc(window, "settings.save", {{"workspaceExportAction", "original"}});
+        StartupFlowTestAccess::rpc(window, "settings.save", {{"workspaceExportAction", "invalid"}});
+        QCOMPARE(loadSettings(settingsPath).workspaceExportAction, "original");
+    }
+
+    void workbenchPreservesLegacyLayoutAndGroupNotesWhenSaving() {
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        QImage image(250, 180, QImage::Format_RGB32);
+        image.fill(QColor("#623927"));
+        Document original = fromImage(image, "file", "Legacy");
+        const QRectF source(10, 20, 90, 60), destination(130, 85, 84, 55);
+        original.layout = importLayoutSequences({{source, {destination}}}, image.size());
+        Note child;
+        child.isPoint = false;
+        child.rect = QRect(131, 86, 20, 12);
+        child.parent = ParentLink{source, ParentState::Child};
+        child.comment = "Child from an older project";
+        original.notes.append(child);
+        window.openCapturedDocument(original);
+        auto payload = StartupFlowTestAccess::snapshot(window);
+        payload["groupNotes"] = QJsonArray{QJsonObject{{"text", "Group-level note"}}};
+        const auto projectFile = fixture.filePath("group.edithere");
+        QTimer::singleShot(0, &window, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                dialog->selectFile(projectFile);
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            }
+        });
+        StartupFlowTestAccess::rpc(window, "file.saveProject", {{"payload", payload}});
+        QVERIFY(QFileInfo::exists(projectFile));
+        const auto saved = loadImageSet(projectFile);
+        const auto &doc = saved.pages.first().document;
+        QCOMPARE(saved.groupNotes.first().toObject().value("text").toString(), "Group-level note");
+        QVERIFY(doc.layout == original.layout);
+        const auto found = std::find_if(doc.notes.cbegin(), doc.notes.cend(),
+                                        [&child](const Note &note) { return note.id == child.id; });
+        QVERIFY(found != doc.notes.cend());
+        QVERIFY(found->parent == child.parent);
+        const auto objects = exportFeedback(doc).value("objects").toArray();
+        QCOMPARE(objects.size(), 1);
+        QCOMPARE(objects.first().toObject().value("children").toArray().size(), 1);
+    }
+
+    void liveWorkbenchSavesAndReopensPageFavorites() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows" || !WebView2Host::runtimeAvailable())
+            QSKIP("Requires the native Windows platform and WebView2 Runtime");
+
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        const char profileSetting[] = "WEBVIEW2_USER_DATA_FOLDER";
+        const auto originalProfile = qgetenv(profileSetting);
+        QVERIFY(qputenv(profileSetting, fixture.filePath("profile").toLocal8Bit()));
+        const auto restoreProfile = qScopeGuard([&] {
+            if (originalProfile.isNull()) qunsetenv(profileSetting);
+            else qputenv(profileSetting, originalProfile);
+        });
+        auto settings = quietSettings();
+        settings.autoSyncSkills = false;
+        B2Window window(settings, fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        auto *host = window.findChild<WebView2Host *>();
+        QVERIFY(host);
+        bool jsReady = false;
+        QJsonObject jsSnapshot;
+        connect(host, &WebView2Host::messageReceived, &window, [&](const QJsonObject &message) {
+            const auto method = message["method"].toString();
+            if (method == "ai.getState") jsReady = true;
+            if (method == "workspace.snapshot") {
+                const auto params = message["params"].toObject();
+                if (params["request"] == "favorite-test") jsSnapshot = params["payload"].toObject();
+            }
+        });
+        const auto save = [&](const QString &file, const QJsonObject &payload) {
+            QTimer::singleShot(0, &window, [&] {
+                if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                    dialog->selectFile(file);
+                    QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+                }
+            });
+            StartupFlowTestAccess::rpc(window, "file.saveProject", {{"payload", payload}});
+            return QFileInfo::exists(file);
+        };
+        auto rpc = [&](const QString &method, const QString &id, QJsonValue favorite = {}) {
+            StartupFlowTestAccess::rpc(window, method, {{"pageId", id}, {"favorite", favorite}});
+        };
+        QImage image(960, 480, QImage::Format_RGB32);
+        image.fill(Qt::yellow);
+        for (int y = 40; y < 120; ++y)
+            for (int x = 20; x < 100; ++x) image.setPixelColor(x, y, QColor("#804020"));
+        const auto input = fixture.filePath("source.png");
+        QVERIFY(image.save(input));
+        QVERIFY(window.openMediaPath(input));
+        QTRY_VERIFY_WITH_TIMEOUT(jsReady, 10000);
+        const auto &pages = StartupFlowTestAccess::pages(window);
+        QVERIFY(!window.hasUnsavedChanges());
+        const QString firstId = pages.first().id;
+        auto stale = StartupFlowTestAccess::snapshot(window);
+        rpc("page.favorite", firstId, QStringLiteral("true"));
+        rpc("page.favorite", "missing", true);
+        rpc("page.favorite", firstId, false);
+        QVERIFY(!window.hasUnsavedChanges());
+        rpc("page.favorite", firstId, true);
+        QVERIFY(window.hasUnsavedChanges());
+        host->postJsonMessage({{"type", "event"}, {"event", "workspace.requestSnapshot"},
+                               {"data", QJsonObject{{"request", "favorite-test"}}}});
+        QTRY_VERIFY_WITH_TIMEOUT(!jsSnapshot.isEmpty(), 5000);
+        QVERIFY(jsSnapshot["pages"].toArray().first().toObject()["favorite"].toBool());
+
+        auto projected = image;
+        for (int y = 92; y < 101; ++y)
+            for (int x = 58; x < 67; ++x) projected.setPixelColor(x, y, Qt::red);
+        const auto rect = [](double x, double y) {
+            return QJsonObject{{"x1", x}, {"y1", y}, {"x2", x + 80}, {"y2", y + 80}};
+        };
+        auto stalePage = stale["pages"].toArray().first().toObject();
+        stalePage["redactedPngBase64"] = QString::fromLatin1(encodePng(projected).toBase64());
+        stalePage["blocks"] = QJsonArray{QJsonObject{{"source", rect(20, 40)}, {"dest", rect(220.25, 40)}}};
+        stale["pages"] = QJsonArray{stalePage};
+        const auto single = fixture.filePath("single.edithere");
+        QVERIFY(save(single, stale));
+        const auto document = loadDocument(single);
+        QVERIFY(document.favorite && document.layout);
+        QCOMPARE(document.image.pixelColor(62, 96), QColor(Qt::red));
+        QCOMPARE(document.image.pixelColor(262, 96), QColor(Qt::yellow));
+        QCOMPARE(layoutMovements(*document.layout).first().destination.x(), 220.25);
+        QCOMPARE(renderLayout(document.image, *document.layout).pixelColor(262, 96), QColor(Qt::red));
+        QCOMPARE(previewImage(document).pixelColor(286, 120), QColor(Qt::red));
+        rpc("page.favorite", firstId, true);
+        QVERIFY(!window.hasUnsavedChanges());
+        QVERIFY(window.openMediaPath(single));
+        QVERIFY(pages.first().document.favorite);
+
+        window.openCapturedDocument(fromImage(image, "file", "Second"));
+        const auto secondId = pages.last().id;
+        const auto sets = fixture.filePath("group.edithere");
+        QVERIFY(save(sets, StartupFlowTestAccess::snapshot(window)));
+        QVERIFY(window.openMediaPath(sets));
+        QCOMPARE(StartupFlowTestAccess::activePage(window), pages.first().id);
+        QVERIFY(pages.first().document.favorite);
+        rpc("page.select", secondId);
+        rpc("page.favorite", pages.first().id, false);
+        QCOMPARE(StartupFlowTestAccess::activePage(window), secondId);
+        rpc("page.remove", secondId);
+        const auto onePageSet = fixture.filePath("group-one.edithere");
+        QVERIFY(save(onePageSet, StartupFlowTestAccess::snapshot(window)));
+        QVERIFY(isImageSetFile(onePageSet));
+        QVERIFY(window.openMediaPath(onePageSet));
+        QCOMPARE(pages.size(), 1);
+        QVERIFY(!pages.first().document.favorite);
+#else
+        QSKIP("Requires the native Windows platform and WebView2 Runtime");
+#endif
+    }
+
+    void workbenchRenamesAndReordersWithoutReplacingPages() {
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        QImage image(40, 40, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        window.openCapturedDocument(fromImage(image, "file", "First"));
+        window.openCapturedDocument(fromImage(image, "file", "Second"));
+        const auto &pages = StartupFlowTestAccess::pages(window);
+        const auto firstId = pages.first().id, secondId = pages.last().id;
+        StartupFlowTestAccess::rpc(window, "page.rename", {{"pageId", secondId}, {"name", "   Renamed  "}});
+        QCOMPARE(pages.last().name, "Renamed");
+        QCOMPARE(pages.last().document.title, "Renamed");
+        for (int i = 0; i < 2; ++i)
+            StartupFlowTestAccess::rpc(window, "page.move", {{"pageId", secondId}, {"offset", -1}});
+        QCOMPARE(pages.first().id, secondId);
+        QCOMPARE(pages.last().id, firstId);
+        QVERIFY(window.hasUnsavedChanges());
+    }
+
+    void workbenchRoutesVideoFromFileDialogAndRestoresFullscreen() {
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.showMaximized();
+        StartupFlowTestAccess::rpc(window, "window.fullscreen");
+        QTRY_VERIFY(window.isFullScreen());
+        StartupFlowTestAccess::rpc(window, "window.close");
+        QTRY_VERIFY(window.isMaximized());
+        QVERIFY(window.isVisible());
+
+        const auto path = fixture.filePath("existing-video.mp4");
+        saveBytes(path, QByteArray("video routing stub"));
+        QSignalSpy requested(&window, &B2Window::openVideoRequested);
+        QTimer chooser;
+        chooser.setInterval(10);
+        connect(&chooser, &QTimer::timeout, &window, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                chooser.stop();
+                dialog->selectFile(path);
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            }
+        });
+        chooser.start();
+        window.triggerOpenDialog();
+        QTRY_COMPARE(requested.size(), 1);
+        QCOMPARE(QFileInfo(requested.first().first().toString()).canonicalFilePath(), QFileInfo(path).canonicalFilePath());
+        QVERIFY(!window.hasDocument());
+    }
+
+    void workbenchShowsCapturedDocumentAfterMinimize() {
+        QTemporaryDir fixture;
+        QVERIFY(fixture.isValid());
+        B2Window window(quietSettings(), fixture.filePath("settings.ini"));
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        QImage image(64, 48, QImage::Format_RGB32);
+        image.fill(Qt::blue);
+        for (const auto state : {Qt::WindowNoState, Qt::WindowMaximized}) {
+            window.setWindowState(state | Qt::WindowMinimized);
+            window.show();
+            QVERIFY(window.isMinimized());
+            window.hide();
+            window.openCapturedDocument(fromImage(image, "screen", "Capture"), true);
+            QVERIFY(window.hasDocument());
+            QVERIFY(window.isVisible());
+            QVERIFY(!window.isMinimized());
+            QCOMPARE(window.isMaximized(), state == Qt::WindowMaximized);
+        }
+    }
+
+    void workbenchCloseRespectsDiscardDecision() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        auto settings = quietSettings();
+        settings.confirmBeforeDiscard = true;
+        B2Window workbench(settings, directory.filePath("settings.ini"));
+        workbench.setAttribute(Qt::WA_DontShowOnScreen);
+        QImage image(120, 80, QImage::Format_RGB32);
+        image.fill(Qt::blue);
+        const auto input = directory.filePath("clean.png");
+        QVERIFY(image.save(input));
+
+        QTimer dialogTimer;
+        bool picked = false;
+        connect(&dialogTimer, &QTimer::timeout, &workbench, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                picked = true;
+                dialog->selectFile(input);
+                QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+            }
+        });
+        dialogTimer.start(10);
+        workbench.triggerOpenDialog();
+        dialogTimer.stop();
+        QVERIFY(picked);
+        QVERIFY(workbench.hasDocument() && !workbench.hasUnsavedChanges());
+        workbench.close();
+        QVERIFY(!workbench.hasDocument() && !workbench.isVisible());
+
+        workbench.openCapturedDocument(fromImage(image, "screen", "First capture"));
+        QVERIFY(workbench.hasDocument() && !workbench.hasUnsavedChanges());
+        workbench.openCapturedDocument(fromImage(image, "screen", "Second capture"));
+        QVERIFY(workbench.hasUnsavedChanges());
+
+        for (const auto choice : {QMessageBox::Cancel, QMessageBox::Discard}) {
+            bool prompted = false;
+            QTimer::singleShot(0, &workbench, [&] {
+                if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    auto *button = dialog->button(choice);
+                    prompted = button && dialog->button(QMessageBox::Save) &&
+                               dialog->button(QMessageBox::Discard) && dialog->button(QMessageBox::Cancel);
+                    if (button) button->click();
+                    else dialog->reject();
+                }
+            });
+            workbench.close();
+            QVERIFY(prompted);
+            const bool kept = choice == QMessageBox::Cancel;
+            QCOMPARE(workbench.hasDocument(), kept);
+            QCOMPARE(workbench.hasUnsavedChanges(), kept);
+            QCOMPARE(workbench.isVisible(), kept);
+        }
+    }
+    void annotationShortcutRespectsDiscardDecision_data() {
+        QTest::addColumn<bool>("discard");
+        QTest::addColumn<bool>("viaTray");
+        QTest::addColumn<bool>("minimized");
+        QTest::newRow("cancel-keeps-edits") << false << false << false;
+        QTest::newRow("discard-opens-empty") << true << false << false;
+        QTest::newRow("restore-before-cancel") << false << false << true;
+        QTest::newRow("restore-before-discard") << true << false << true;
+#ifndef Q_OS_MACOS
+        QTest::newRow("tray-cancel-keeps-edits") << false << true << false;
+        QTest::newRow("tray-restore-before-discard") << true << true << true;
+#endif
+    }
+    void annotationShortcutRespectsDiscardDecision() {
+        QFETCH(bool, discard);
+        QFETCH(bool, viaTray);
+        QFETCH(bool, minimized);
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        auto editor = editorOf(controller);
+        auto shortcut = controller.findChild<GlobalShortcut *>("annotateShortcut");
+        QVERIFY(editor && shortcut);
+        QImage picture(120, 80, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        auto document = fromImage(picture, "file", "尚未保存的批注");
+        Note note;
+        note.isGlobal = true;
+        note.comment = "保留这条批注";
+        document.notes.append(note);
+        document.dirty = true;
+        editor->setDocument(document);
+        if (minimized) {
+            editor->showMinimized();
+            QTRY_VERIFY(editor->isMinimized());
+        }
+        bool prompted = false;
+        bool restoredBeforePrompt = false;
+        QTimer::singleShot(0, [&] {
+            auto question = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            QVERIFY(question);
+            prompted = true;
+            restoredBeforePrompt = editor->isVisible() && !editor->isMinimized() && question->isVisible();
+            if (viaTray) {
+                // Reentrant tray notifications during the discard question must
+                // neither replace work nor leave a delayed capture behind.
+                auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+                emit tray->activated(QSystemTrayIcon::DoubleClick);
+                emit tray->activated(QSystemTrayIcon::Trigger);
+            }
+            question->button(discard ? QMessageBox::Discard : QMessageBox::Cancel)->click();
+        });
+        QVERIFY(annotation(controller, shortcut, viaTray));
+        QVERIFY(prompted);
+        QVERIFY(restoredBeforePrompt);
+        if (viaTray) {
+            QTest::qWait(QApplication::doubleClickInterval() + 30);
+            QVERIFY(!controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        }
+        if (discard) {
+            QVERIFY(editor->isVisible());
+            QVERIFY(!editor->hasDocument());
+            QVERIFY(editor->findChild<QWidget *>("emptyWell")->isVisible());
+        } else {
+            QVERIFY(editor->hasDocument());
+            QCOMPARE(editor->document().id, document.id);
+            QCOMPARE(editor->document().png, document.png);
+            QVERIFY(editor->document().notes == document.notes);
+            QVERIFY(editor->document().dirty);
+        }
+        editor->hide();
+    }
+    void annotationShortcutPreservesActiveAgentSession_data() {
+        QTest::addColumn<bool>("viaTray");
+        QTest::newRow("shortcut") << false;
+#ifndef Q_OS_MACOS
+        QTest::newRow("tray") << true;
+#endif
+    }
+    void annotationShortcutPreservesActiveAgentSession() {
+        QFETCH(bool, viaTray);
+        QTemporaryDir directory;
+        const auto input = directory.filePath("input.png");
+        const auto output = directory.filePath("feedback.json");
+        QImage picture(120, 80, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        QVERIFY(picture.save(input));
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        auto editor = editorOf(controller);
+        auto shortcut = controller.findChild<GlobalShortcut *>("annotateShortcut");
+        QVERIFY(editor && shortcut);
+        const auto response = controller.handleAgentRequest({{"command", "annotate"}, {"input", input},
+                                                              {"output", output}, {"timeout", 60}});
+        QVERIFY(response.value("pending").toBool());
+        const auto id = editor->document().id;
+        QSignalSpy finished(&controller, &Controller::agentSessionFinished);
+        QVERIFY(annotation(controller, shortcut, viaTray));
+        QVERIFY(editor->hasDocument());
+        QCOMPARE(editor->document().id, id);
+        QVERIFY(controller.handleAgentRequest({{"command", "status"}}).value("agentSession").toBool());
+        QCOMPARE(finished.count(), 0);
+        QVERIFY(!QFileInfo::exists(output));
+        controller.cancelAgentSession(response.value("session").toString(), "cancelled", "Test cleanup");
+        editor->hide();
+    }
+    void annotationShortcutDoesNotInterruptModalOrCapture_data() {
+        annotationShortcutPreservesActiveAgentSession_data();
+    }
+    void annotationShortcutDoesNotInterruptModalOrCapture() {
+        QFETCH(bool, viaTray);
+        QTemporaryDir directory;
+        Controller controller(nullptr, quietSettings(), directory.filePath("settings.ini"));
+        auto editor = editorOf(controller);
+        auto shortcut = controller.findChild<GlobalShortcut *>("annotateShortcut");
+        QVERIFY(editor && shortcut);
+        QImage picture(120, 80, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        const auto document = fromImage(picture, "file", "正在使用的图片");
+        editor->setDocument(document);
+        editor->hide();
+        QDialog modal(editor);
+        modal.setModal(true);
+        modal.show();
+        QTRY_COMPARE(QApplication::activeModalWidget(), &modal);
+        QVERIFY(annotation(controller, shortcut, viaTray));
+        QCOMPARE(editor->document().id, document.id);
+        QVERIFY(!editor->isVisible());
+        modal.reject();
+        QTRY_VERIFY(!QApplication::activeModalWidget());
+
+        // Trigger while the capture preparation is queued; no screen read is needed.
+        controller.capture();
+        QVERIFY(controller.handleAgentRequest({{"command", "status"}}).value("capturing").toBool());
+        QVERIFY(annotation(controller, shortcut, viaTray));
+        QCOMPARE(editor->document().id, document.id);
+        QVERIFY(!editor->isVisible());
+    }
+    void clipboardPinsCanBeToggledAndReboundWhileOpen() {
+        QTemporaryDir directory;
+        auto settings = quietSettings();
+        settings.language = LanguageMode::SimplifiedChinese;
+        settings.launchAtLogin = launchAtLoginEnabled();
+        Controller controller(nullptr, settings, directory.filePath("settings.ini"));
+        auto *clipboard = QApplication::clipboard();
+        clipboard->setText("No image");
+        auto *pinShortcut = controller.findChild<GlobalShortcut *>("pinClipboardShortcut");
+        auto *toggle = controller.findChild<GlobalShortcut *>("togglePinsShortcut");
+        QVERIFY(pinShortcut && toggle);
+        QVERIFY(QMetaObject::invokeMethod(pinShortcut, "triggered"));
+        QVERIFY(StartupFlowTestAccess::pins(controller).isEmpty());
+
+        QImage image(80, 60, QImage::Format_RGB32);
+        image.fill(Qt::darkGreen);
+        clipboard->setImage(image);
+        auto *editor = editorOf(controller);
+        auto *pinAction = editor->findChild<QAction *>("trayPinClipboard");
+        QVERIFY(pinAction);
+        pinAction->trigger();
+        QTRY_COMPARE(StartupFlowTestAccess::pins(controller).size(), 1);
+        QVERIFY(QMetaObject::invokeMethod(pinShortcut, "triggered"));
+        const auto pins = StartupFlowTestAccess::pins(controller);
+        QCOMPARE(pins.size(), 2);
+        for (const auto *pin : pins) {
+            QVERIFY(pin->isVisible());
+            QCOMPARE(pin->image().pixelColor(0, 0), image.pixelColor(0, 0));
+        }
+        QVERIFY(QMetaObject::invokeMethod(toggle, "triggered"));
+        for (const auto *pin : pins) QVERIFY(!pin->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(toggle, "triggered"));
+        for (const auto *pin : pins) QVERIFY(pin->isVisible());
+
+        auto next = settings;
+        next.shortcuts["pinClose"] = QKeySequence("F6");
+        next.shortcuts["pinCopy"] = {};
+        const auto error = StartupFlowTestAccess::applySettings(controller, next);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        for (auto *pin : pins) {
+            QSignalSpy copied(pin, &PinnedImageWindow::copyRequested);
+            QTest::keyClick(pin, Qt::Key_C, Qt::ControlModifier);
+            QCOMPARE(copied.count(), 0);
+            QTest::keyClick(pin, Qt::Key_Escape);
+            QVERIFY(pin->isVisible());
+            QTest::keyClick(pin, Qt::Key_F6);
+            QVERIFY(!pin->isVisible());
+        }
+        QVERIFY(StartupFlowTestAccess::pins(controller).isEmpty());
+        clipboard->clear();
+    }
+
+    void pinGlobalShortcutsRollBackTogether() {
+#ifdef Q_OS_WIN
+        QTemporaryDir directory;
+        const auto path = directory.filePath("settings.ini");
+        auto settings = quietSettings();
+        settings.language = LanguageMode::SimplifiedChinese;
+        settings.launchAtLogin = launchAtLoginEnabled();
+        settings.shortcuts["pinClipboard"] = QKeySequence("Ctrl+Alt+Shift+F17");
+        settings.shortcuts["togglePins"] = QKeySequence("Ctrl+Alt+Shift+F18");
+        QVERIFY(saveSettings(settings, nullptr, path));
+        Controller controller(nullptr, settings, path);
+        auto *pin = controller.findChild<GlobalShortcut *>("pinClipboardShortcut");
+        auto *toggle = controller.findChild<GlobalShortcut *>("togglePinsShortcut");
+        QCOMPARE(pin->sequence(), settings.shortcuts.value("pinClipboard"));
+        QCOMPARE(toggle->sequence(), settings.shortcuts.value("togglePins"));
+
+        GlobalShortcut occupied;
+        const QKeySequence blocked("Ctrl+Alt+Shift+F19");
+        QVERIFY2(occupied.start(blocked), qPrintable(occupied.lastError()));
+        auto next = settings;
+        next.shortcuts["pinClipboard"] = QKeySequence("Ctrl+Alt+Shift+F20");
+        next.shortcuts["togglePins"] = blocked;
+        QVERIFY(!StartupFlowTestAccess::applySettings(controller, next).isEmpty());
+        QCOMPARE(pin->sequence(), settings.shortcuts.value("pinClipboard"));
+        QCOMPARE(toggle->sequence(), settings.shortcuts.value("togglePins"));
+        QCOMPARE(loadSettings(path).shortcuts, settings.shortcuts);
+
+        next = settings;
+        std::swap(next.shortcuts["pinClipboard"], next.shortcuts["togglePins"]);
+        const auto error = StartupFlowTestAccess::applySettings(controller, next);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(pin->sequence(), next.shortcuts.value("pinClipboard"));
+        QCOMPARE(toggle->sequence(), next.shortcuts.value("togglePins"));
+        QCOMPARE(loadSettings(path).shortcuts, next.shortcuts);
+#else
+        QSKIP("Native registration rollback uses Windows hotkeys");
+#endif
+    }
+
+    void unrelatedSettingsSaveLeavesInactiveShortcutsUnregistered() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto settingsFile = directory.filePath("settings.ini");
+        auto settings = quietSettings();
+        settings.language = LanguageMode::SimplifiedChinese;
+        settings.launchAtLogin = launchAtLoginEnabled();
+        settings.shortcuts["capture"] = QKeySequence("Ctrl+Alt+Shift+F21", QKeySequence::PortableText);
+        settings.shortcuts["annotate"] = QKeySequence("Ctrl+Alt+Shift+F22", QKeySequence::PortableText);
+#ifdef Q_OS_WIN
+        GlobalShortcut occupiedCapture;
+        GlobalShortcut occupiedAnnotate;
+        QVERIFY2(occupiedCapture.start(settings.shortcuts.value("capture")), qPrintable(occupiedCapture.lastError()));
+        QVERIFY2(occupiedAnnotate.start(settings.shortcuts.value("annotate")), qPrintable(occupiedAnnotate.lastError()));
+#endif
+        QVERIFY(saveSettings(settings, nullptr, settingsFile));
+        Controller controller(nullptr, settings, settingsFile);
+        auto capture = controller.findChild<GlobalShortcut *>("captureShortcut");
+        auto annotate = controller.findChild<GlobalShortcut *>("annotateShortcut");
+        QVERIFY(capture && annotate);
+#ifndef Q_OS_WIN
+        // Simulate inactive bindings on desktops without reliable global shortcut registration.
+        capture->stop();
+        annotate->stop();
+#endif
+        QVERIFY(capture->sequence().isEmpty());
+        QVERIFY(annotate->sequence().isEmpty());
+
+        auto next = settings;
+        next.confirmBeforeDiscard = !settings.confirmBeforeDiscard;
+        const auto error = StartupFlowTestAccess::applySettings(controller, next);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(loadSettings(settingsFile).confirmBeforeDiscard, next.confirmBeforeDiscard);
+        QCOMPARE(loadSettings(settingsFile).shortcuts, settings.shortcuts);
+        QVERIFY(capture->sequence().isEmpty());
+        QVERIFY(annotate->sequence().isEmpty());
+    }
+    void annotationShortcutSettingsApplyIsTransactional_data() {
+        QTest::addColumn<bool>("saveChanges");
+        QTest::newRow("native-and-cancel") << false;
+        QTest::newRow("save-rollback-disable") << true;
+    }
+    void annotationShortcutSettingsApplyIsTransactional() {
+        QFETCH(bool, saveChanges);
+#ifdef Q_OS_WIN
+        QString startupError;
+        const bool hasLoginItem = launchAtLoginEnabled(&startupError);
+        QTemporaryDir directory;
+        const auto settingsFile = directory.filePath("settings.ini");
+        const QKeySequence originalCapture("Ctrl+Alt+Shift+F17", QKeySequence::PortableText);
+        const QKeySequence originalAnnotate("Ctrl+Alt+Shift+F18", QKeySequence::PortableText);
+        const QKeySequence occupied("Ctrl+Alt+Shift+F19", QKeySequence::PortableText);
+        const QKeySequence replacement("Ctrl+Alt+Shift+F20", QKeySequence::PortableText);
+        auto settings = quietSettings();
+        settings.language = LanguageMode::SimplifiedChinese;
+        settings.launchAtLogin = startupError.isEmpty() && hasLoginItem;
+        settings.shortcuts["capture"] = originalCapture;
+        settings.shortcuts["annotate"] = originalAnnotate;
+        QVERIFY(saveSettings(settings, nullptr, settingsFile));
+        Controller controller(nullptr, settings, settingsFile);
+        StartupFlowTestAccess::useLegacyUi(controller);
+        auto editor = editorOf(controller);
+        auto capture = controller.findChild<GlobalShortcut *>("captureShortcut");
+        auto annotate = controller.findChild<GlobalShortcut *>("annotateShortcut");
+        auto trayAction = editor ? editor->findChild<QAction *>("trayAnnotate") : nullptr;
+        QVERIFY(editor && capture && annotate && trayAction);
+        QCOMPARE(capture->sequence(), originalCapture);
+        QCOMPARE(annotate->sequence(), originalAnnotate);
+        // Check the OS registration and deliver its native message without relying on keyboard focus.
+        GlobalShortcut verifier;
+        QVERIFY(!verifier.start(originalAnnotate));
+        QVERIFY(StartupFlowTestAccess::postHotkey(*annotate, VK_F18));
+        QTRY_VERIFY_WITH_TIMEOUT(editor->isVisible(), 1500);
+        QVERIFY(!editor->hasDocument());
+
+        auto editBindings = [&](const QKeySequence &captureKey, const QKeySequence &annotateKey,
+                                bool save, bool expectConflict = false) {
+            QTimer::singleShot(0, [&] {
+                auto dialog = qobject_cast<SettingsDialog *>(QApplication::activeModalWidget());
+                QVERIFY(dialog);
+                QTimer::singleShot(1500, dialog, &QDialog::reject);
+                QVERIFY(capture->sequence().isEmpty());
+                QVERIFY(annotate->sequence().isEmpty());
+                dialog->findChild<QKeySequenceEdit *>("shortcut_capture")->setKeySequence(captureKey);
+                dialog->findChild<QKeySequenceEdit *>("shortcut_annotate")->setKeySequence(annotateKey);
+                auto single = dialog->findChild<QComboBox *>("traySingleClick");
+                auto twice = dialog->findChild<QComboBox *>("trayDoubleClick");
+                QVERIFY(single && twice);
+                single->setCurrentIndex(single->findData("none"));
+                twice->setCurrentIndex(twice->findData("show"));
+                if (save) {
+                    dialog->findChild<QPushButton *>("settingsSave")->click();
+                    if (expectConflict) {
+                        QVERIFY(dialog->isVisible());
+                        auto error = dialog->findChild<QLabel *>("errorLabel");
+                        QVERIFY(error && error->isVisible());
+                        QVERIFY(!error->text().isEmpty());
+                        dialog->reject();
+                    }
+                } else {
+                    dialog->reject();
+                }
+            });
+            controller.openSettings();
+        };
+        editBindings(replacement, occupied, false);
+        QCOMPARE(capture->sequence(), originalCapture);
+        QCOMPARE(annotate->sequence(), originalAnnotate);
+        QCOMPARE(loadSettings(settingsFile).shortcuts, settings.shortcuts);
+        QCOMPARE(loadSettings(settingsFile).trayDoubleClick, QString("annotate"));
+        if (!saveChanges) {
+            editor->hide();
+            return;
+        }
+
+        editBindings(originalCapture, originalAnnotate, true);
+        QCOMPARE(capture->sequence(), originalCapture);
+        QCOMPARE(annotate->sequence(), originalAnnotate);
+        QCOMPARE(loadSettings(settingsFile).shortcuts, settings.shortcuts);
+
+        // Both registrations must be released before saving a swap.
+        editBindings(originalAnnotate, originalCapture, true);
+        QCOMPARE(capture->sequence(), originalAnnotate);
+        QCOMPARE(annotate->sequence(), originalCapture);
+        const auto saved = loadSettings(settingsFile);
+        QCOMPARE(saved.shortcuts.value("capture"), originalAnnotate);
+        QCOMPARE(saved.shortcuts.value("annotate"), originalCapture);
+        QCOMPARE(saved.traySingleClick, QString("none"));
+        QCOMPARE(saved.trayDoubleClick, QString("show"));
+        QImage current(80, 60, QImage::Format_RGB32); current.fill(Qt::blue);
+        const auto document = fromImage(current, "file", "设置保存后立即生效");
+        editor->setDocument(document); editor->hide();
+        auto tray = controller.findChild<QSystemTrayIcon *>("edithereTray");
+        emit tray->activated(QSystemTrayIcon::DoubleClick);
+        QVERIFY(editor->isVisible());
+        QCOMPARE(editor->document().id, document.id);
+        QVERIFY(trayAction->text().contains(originalCapture.toString(QKeySequence::NativeText)));
+
+        GlobalShortcut blocker;
+        QVERIFY2(blocker.start(occupied), qPrintable(blocker.lastError()));
+        editBindings(replacement, occupied, true, true);
+        QCOMPARE(capture->sequence(), originalAnnotate);
+        QCOMPARE(annotate->sequence(), originalCapture);
+        QVERIFY(loadSettings(settingsFile) == saved);
+        QImage picture(120, 80, QImage::Format_RGB32);
+        picture.fill(Qt::blue);
+        editor->setDocument(fromImage(picture, "file", "注册恢复后打开空窗口"));
+        editor->hide();
+        QVERIFY(!verifier.start(originalCapture));
+        QVERIFY(StartupFlowTestAccess::postHotkey(*annotate, VK_F17));
+        QTRY_VERIFY_WITH_TIMEOUT(editor->isVisible() && !editor->hasDocument(), 1500);
+
+        editBindings(originalAnnotate, {}, true);
+        QVERIFY(annotate->sequence().isEmpty());
+        QVERIFY(loadSettings(settingsFile).shortcuts.value("annotate").isEmpty());
+        QVERIFY(!trayAction->text().contains(originalCapture.toString(QKeySequence::NativeText)));
+        GlobalShortcut released;
+        QVERIFY2(released.start(originalCapture), qPrintable(released.lastError()));
+        editor->hide();
+#endif
+    }
+
+    void b2AddressBarEnterOpensWebPageFromEmptyWorkspace() {
+        B2Window window(quietSettings());
+        auto *address = window.findChild<QLineEdit *>("webAddressInput");
+        QVERIFY(address);
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 0);
+        QTest::keyClicks(address, "http://127.0.0.1:5174/");
+        QCOMPARE(address->text(), QString("http://127.0.0.1:5174/"));
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(300);
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 1);
+        QVERIFY(StartupFlowTestAccess::pages(window).first().isWeb);
+        QCOMPARE(StartupFlowTestAccess::activePage(window), StartupFlowTestAccess::pages(window).first().id);
+    }
+
+
+    void b2AddressBarEnterAfterRemovingTheLastPage() {
+        B2Window window(quietSettings());
+        auto *address = window.findChild<QLineEdit *>("webAddressInput");
+        QVERIFY(address);
+        QTest::keyClicks(address, "http://127.0.0.1:5174/");
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(300);
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 1);
+        const QString id = StartupFlowTestAccess::pages(window).first().id;
+        StartupFlowTestAccess::rpc(window, "page.remove", {{"pageId", id}});
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 0);
+        QTest::qWait(100);
+        address->clear();
+        QTest::keyClicks(address, "http://127.0.0.1:5174/");
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(300);
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 1);
+        QVERIFY(StartupFlowTestAccess::pages(window).first().isWeb);
+    }
+
+    void b2AddressBarEnterUsesQLineEditFocusEvenWhenWindowWasNotShown() {
+        B2Window window(quietSettings());
+        window.show();
+        auto *address = window.findChild<QLineEdit *>("webAddressInput");
+        QVERIFY(address);
+        address->setFocus();
+        QTRY_VERIFY_WITH_TIMEOUT(address->hasFocus(), 1500);
+        QTest::keyClicks(address, "http://127.0.0.1:5174/");
+        QTest::keyClick(address, Qt::Key_Enter);
+        QTest::qWait(300);
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 1);
+    }
+
+
+    void b2AddressBarNavigationKeepsTheBrowserSurfaceVisible() {
+        B2Window window(quietSettings());
+        window.resize(1360, 900);
+        window.show();
+        QTest::qWait(150);
+        StartupFlowTestAccess::rpc(window, "web.open", {{"url", ""}, {"newPage", true}});
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 1);
+        const QString id = StartupFlowTestAccess::pages(window).first().id;
+        StartupFlowTestAccess::rpc(window, "web.canvasRect", {{"pageId", id}, {"visible", true},
+            {"x", 50}, {"y", 100}, {"width", 600}, {"height", 400}, {"dpr", 1.0}});
+        QVERIFY(StartupFlowTestAccess::webCanvasVisible(window));
+        // Navigating the already active web tab must not hide the browser surface:
+        // the shell only re-reports the canvas rect when the layout changes.
+        window.openWebUrl(QStringLiteral("http://127.0.0.1:5174/"));
+        QVERIFY(StartupFlowTestAccess::webCanvasVisible(window));
+    }
+
+};
+QTEST_MAIN(StartupFlowTests)
+#include "startup_flow_test.moc"
