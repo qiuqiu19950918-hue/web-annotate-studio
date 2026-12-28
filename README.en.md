@@ -8,6 +8,13 @@
 
 **Web Annotate Studio** adds a complete **built-in browser + web annotation mode** to EditHere's desktop annotation workbench: open local or remote pages directly in the app, freeze the current viewport, annotate with the existing tools, and export feedback JSON whose annotated objects carry DOM location data (selector / component / source file) so an AI can jump straight to the front-end code.
 
+## Download
+
+[![Download Windows portable ZIP](https://img.shields.io/badge/%E2%AC%87-Download%20Windows%20portable%20ZIP-2f75f0?style=for-the-badge&logo=github&logoColor=white)](https://github.com/qiuqiu19950918-hue/web-annotate-studio/releases/latest/download/WebAnnotateStudio-win-x64.zip)
+
+- Latest release: **v0.14.20** (Windows x64 portable build; extract and run `EditHere.exe`; requires the WebView2 Runtime, Windows 10 1809+)
+- Checksums: [SHA256SUMS.txt](https://github.com/qiuqiu19950918-hue/web-annotate-studio/releases/latest/download/SHA256SUMS.txt) · All releases and notes: [Releases](https://github.com/qiuqiu19950918-hue/web-annotate-studio/releases/latest)
+
 ## What was optimized
 
 | Improvement | Details |

@@ -8,6 +8,13 @@
 
 **Web Annotate Studio** 为 EditHere 的桌面标注工作台新增了完整的**内置浏览器 + 网页批注（Web 模式）**：直接在窗口里打开本地或线上网页，冻结当前视口后用原有标注工具圈点，导出的反馈 JSON 会自动带上被标注元素的 DOM 定位信息（选择器 / 组件 / 源码文件），让 AI 直接定位并修改前端代码。
 
+## 下载
+
+[![下载 Windows 免安装版](https://img.shields.io/badge/%E2%AC%87-%E4%B8%8B%E8%BD%BD%20Windows%20%E5%85%8D%E5%AE%89%E8%A3%85%E7%89%88%20ZIP-2f75f0?style=for-the-badge&logo=github&logoColor=white)](https://github.com/qiuqiu19950918-hue/web-annotate-studio/releases/latest/download/WebAnnotateStudio-win-x64.zip)
+
+- 最新发行版：**v0.14.20**（Windows x64 免安装版，解压后运行 `EditHere.exe`；需要 WebView2 Runtime，Windows 10 1809+）
+- 校验文件：[SHA256SUMS.txt](https://github.com/qiuqiu19950918-hue/web-annotate-studio/releases/latest/download/SHA256SUMS.txt) · 全部版本与更新说明：[Releases](https://github.com/qiuqiu19950918-hue/web-annotate-studio/releases/latest)
+
 ## 核心优化点
 
 | 优化点 | 说明 |
