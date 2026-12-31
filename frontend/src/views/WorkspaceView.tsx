@@ -550,6 +550,18 @@ export default function WorkspaceView({
       })
       .catch(() => setWebFreezing(false));
   };
+  // While a web tab is live the canvas controls drive the browser's own zoom;
+  // the frozen snapshot keeps the regular canvas zoom.
+  const setWebZoom = (factor: number) => {
+    const page = activePage;
+    if (!page?.isWeb || !webSurface || !isDesktopWebView()) return;
+    void desktopRpc('web.zoom', { pageId: page.id, factor: Math.min(5, Math.max(0.25, factor)) }).catch(() => {});
+  };
+  const fitWebPage = () => {
+    const page = activePage;
+    if (!page?.isWeb || !webSurface || !isDesktopWebView()) return;
+    void desktopRpc('web.fit', { pageId: page.id }).catch(() => {});
+  };
   const mountedRef = useRef(false);
   useLayoutEffect(() => {
     mountedRef.current = true;
@@ -1560,16 +1572,28 @@ export default function WorkspaceView({
   };
 
   const stepZoom = (factor: number) => {
+    if (webLiveRef.current) {
+      setWebZoom((activePage?.webZoom ?? 1) * factor);
+      return;
+    }
     actualSizeRef.current = false;
     setCanvasView((view) => ({ ...view, zoom: clampZoom(view.zoom * factor) }));
   };
 
   const resetCanvasView = () => {
+    if (webLiveRef.current) {
+      fitWebPage();
+      return;
+    }
     actualSizeRef.current = false;
     setCanvasView(FIT_VIEW);
   };
 
   const toggleActualSize = () => {
+    if (webLiveRef.current) {
+      setWebZoom(1);
+      return;
+    }
     if (actualSizeRef.current) {
       resetCanvasView();
       return;
@@ -3037,28 +3061,29 @@ export default function WorkspaceView({
               <div className="canvas-zoom-pill">
                 <button
                   className="icon-button"
-                  aria-label={t("workspace.zoomOut")}
+                  aria-label={webSurface ? t("workspace.webZoomOut") : t("workspace.zoomOut")}
                   onClick={() => stepZoom(1 / ZOOM_STEP)}
-                  {...tipProps(t("workspace.zoomOut"), 'below')}
+                  {...tipProps(webSurface ? t("workspace.webZoomOut") : t("workspace.zoomOut"), 'below')}
                 >
                   <MinusIcon size={14} />
                 </button>
                 <button className="button ghost sm" onClick={toggleActualSize}
-                  aria-label={t("workspace.toggleActualPixelSize")}>
-                  {Math.round(zoom * pixelFitScale)}%
+                  aria-label={webSurface ? t("workspace.resetWebZoom") : t("workspace.toggleActualPixelSize")}>
+                  {webSurface ? Math.round((activePage?.webZoom ?? 1) * 100) : Math.round(zoom * pixelFitScale)}%
                 </button>
                 <button
                   className="icon-button"
-                  aria-label={t("workspace.zoomIn")}
+                  aria-label={webSurface ? t("workspace.webZoomIn") : t("workspace.zoomIn")}
                   onClick={() => stepZoom(ZOOM_STEP)}
-                  {...tipProps(t("workspace.zoomIn"), 'below')}
+                  {...tipProps(webSurface ? t("workspace.webZoomIn") : t("workspace.zoomIn"), 'below')}
                 >
                   <PlusIcon size={14} />
                 </button>
                 <button
                   className="button ghost sm"
                   onClick={resetCanvasView}
-                  {...tipProps(shortcutLabel(t("workspace.fitAndCenterCanvas"), 'fit'), 'below')}
+                  {...tipProps(webSurface ? t("workspace.fitWebPage")
+                    : shortcutLabel(t("workspace.fitAndCenterCanvas"), 'fit'), 'below')}
                 >{t("workspace.fit")}</button>
               </div>
 

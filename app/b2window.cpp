@@ -30,6 +30,7 @@
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QPointer>
 #include <QRectF>
 #include <QSize>
 #include <QVBoxLayout>
@@ -715,6 +716,11 @@ void B2Window::syncWebPageState(B2Page &page) {
         page.webLoading = loading;
         changed = true;
     }
+    const double zoom = widget->zoomFactor();
+    if (qAbs(zoom - page.webZoom) > 0.0005) {
+        page.webZoom = zoom;
+        changed = true;
+    }
     // Tabs are named after their document title until the user renames one.
     if (page.nameAuto && !title.isEmpty() && title != page.name) {
         const QString desired = title.left(200);
@@ -963,6 +969,43 @@ void B2Window::handleWebLive(const QJsonValue &rpcId, const QJsonObject &params)
     activateWebPage(pageId, true);
     pushSessionState();
     sendRpcResult(rpcId, true, QJsonObject{{"pageId", pageId}});
+}
+
+void B2Window::handleWebZoom(const QJsonValue &rpcId, const QJsonObject &params) {
+    const QString pageId = params.value("pageId").toString();
+    B2Page *page = pageId.isEmpty() ? activePage() : findPage(pageId);
+    if (!page || !page->isWeb) {
+        sendRpcResult(rpcId, false, {}, tr("未找到对应的网页标签页。"));
+        return;
+    }
+    WebBrowserPage *widget = ensureWebWidget(*page);
+    widget->setZoomFactor(params.value("factor").toDouble(1.0));
+    page->webZoom = widget->zoomFactor();
+    if (page->id == activePageId_) updateWebBar();
+    pushSessionState();
+    sendRpcResult(rpcId, true, QJsonObject{{"pageId", page->id}, {"zoom", page->webZoom}});
+}
+
+void B2Window::handleWebFit(const QJsonValue &rpcId, const QJsonObject &params) {
+    const QString pageId = params.value("pageId").toString();
+    B2Page *page = pageId.isEmpty() ? activePage() : findPage(pageId);
+    if (!page || !page->isWeb) {
+        sendRpcResult(rpcId, false, {}, tr("未找到对应的网页标签页。"));
+        return;
+    }
+    QPointer<WebBrowserPage> widget = ensureWebWidget(*page);
+    QPointer<B2Window> self(this);
+    const QString targetId = page->id;
+    widget->fitToWidth([self, widget, rpcId, targetId](double zoom) {
+        if (!self) return;
+        B2Page *target = self->findPage(targetId);
+        if (target && target->webWidget == widget) {
+            target->webZoom = zoom;
+            if (target->id == self->activePageId_) self->updateWebBar();
+            self->pushSessionState();
+        }
+        self->sendRpcResult(rpcId, true, QJsonObject{{"pageId", targetId}, {"zoom", zoom}});
+    });
 }
 
 void B2Window::openWebUrl(const QUrl &url) {
@@ -1442,6 +1485,7 @@ QJsonArray B2Window::buildPagesJson() const {
             item.insert("url", page.webUrl.toString());
             item.insert("webLive", page.webLive);
             item.insert("webLoading", page.webLoading);
+            item.insert("webZoom", page.webZoom);
             if (page.document.image.isNull()) {
                 // Live tab with nothing frozen yet: the shell only draws a
                 // placeholder canvas under the browser surface.
@@ -1906,6 +1950,16 @@ void B2Window::handleWebMessage(const QJsonObject &message) {
 
     if (method == "web.live") {
         handleWebLive(id, params);
+        return;
+    }
+
+    if (method == "web.zoom") {
+        handleWebZoom(id, params);
+        return;
+    }
+
+    if (method == "web.fit") {
+        handleWebFit(id, params);
         return;
     }
 

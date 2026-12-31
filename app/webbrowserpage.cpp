@@ -8,8 +8,10 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QPointer>
 #include <QSet>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -262,6 +264,60 @@ void WebBrowserPage::zoomOut() {
 
 void WebBrowserPage::resetZoom() {
     impl_->view->setZoomFactor(1.0);
+}
+
+void WebBrowserPage::setZoomFactor(double factor) {
+    impl_->view->setZoomFactor(factor);
+}
+
+void WebBrowserPage::fitToWidth(const std::function<void(double)> &callback) {
+    QPointer<WebBrowserPage> self(this);
+    QPointer<BrowserWebView> view = impl_->view;
+    auto done = std::make_shared<std::function<void()>>([self, view, callback] {
+        if (!self) return;
+        emit self->stateChanged();
+        if (callback) callback(view ? view->zoomFactor() : 1.0);
+    });
+    auto attempt = std::make_shared<std::function<void(int)>>();
+    *attempt = [self, view, done, attempt](int remaining) {
+        if (!self || !view) {
+            (*done)();
+            return;
+        }
+        view->executeScript(QStringLiteral(
+            "(function(){var d=document.documentElement,b=document.body;"
+            "return {clientWidth:d?d.clientWidth:0,"
+            "scrollWidth:Math.max(d?d.scrollWidth:0,b?b.scrollWidth:0)};})()"),
+            [self, view, done, attempt, remaining](const QJsonValue &value) {
+                if (!self || !view) {
+                    (*done)();
+                    return;
+                }
+                const QJsonObject metrics = value.toObject();
+                const double clientWidth = metrics.value("clientWidth").toDouble();
+                const double scrollWidth = metrics.value("scrollWidth").toDouble();
+                const double current = view->zoomFactor();
+                double next = current;
+                if (clientWidth > 0 && scrollWidth > clientWidth + 1)
+                    next = current * clientWidth / scrollWidth;
+                else if (current > 1.001)
+                    next = 1.0;
+                else {
+                    (*done)();
+                    return;
+                }
+                next = qBound(0.25, next, 5.0);
+                view->setZoomFactor(next);
+                if (qAbs(next - current) < 0.005 || remaining <= 1) {
+                    (*done)();
+                    return;
+                }
+                // The page can reflow at the new zoom; measure again before
+                // deciding whether the width fits.
+                QTimer::singleShot(150, self, [attempt, remaining]() { (*attempt)(remaining - 1); });
+            });
+    };
+    (*attempt)(4);
 }
 
 bool WebBrowserPage::canGoBack() const {

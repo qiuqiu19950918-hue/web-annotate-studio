@@ -5,6 +5,7 @@
 #include <QUrl>
 #include <QWidget>
 
+#include <functional>
 #include <memory>
 
 namespace h2d {
@@ -30,6 +31,11 @@ class WebBrowserPage final : public QWidget {
     void zoomIn();
     void zoomOut();
     void resetZoom();
+    void setZoomFactor(double factor);
+    // Fits the document width into the visible surface. A responsive page can
+    // reflow after each change, so this measures and adjusts a few times before
+    // reporting the final factor. If the page already fits at <=100%, it stays.
+    void fitToWidth(const std::function<void(double)> &callback = {});
 
     bool canGoBack() const;
     bool canGoForward() const;

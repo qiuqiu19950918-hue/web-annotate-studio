@@ -111,6 +111,8 @@ export interface GalleryPage {
   url?: string;
   webLive?: boolean;
   webLoading?: boolean;
+  /** Current WebView2 zoom factor (1 = 100%). */
+  webZoom?: number;
 }
 
 export const isUnfrozenWebPage = (page: GalleryPage) => Boolean(page.isWeb && !page.imageUrl);

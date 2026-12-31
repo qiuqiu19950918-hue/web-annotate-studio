@@ -39,6 +39,7 @@ struct B2Page {
     bool isWeb = false;
     bool webLive = false;
     bool webLoading = false;
+    double webZoom = 1.0;
     bool nameAuto = false;
     QUrl webUrl;
     WebBrowserPage *webWidget = nullptr;
@@ -188,6 +189,8 @@ class B2Window final : public QMainWindow {
     void handleWebCanvasRect(const QJsonObject &params);
     void handleWebFreeze(const QJsonValue &rpcId, const QJsonObject &params);
     void handleWebLive(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleWebZoom(const QJsonValue &rpcId, const QJsonObject &params);
+    void handleWebFit(const QJsonValue &rpcId, const QJsonObject &params);
 
     B2AssetServer server_;
     WebView2Host *webview_ = nullptr;

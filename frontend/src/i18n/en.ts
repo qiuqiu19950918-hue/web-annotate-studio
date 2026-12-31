@@ -600,7 +600,11 @@ const messages = {
   "workspace.viewOrExportJson": "View or Export JSON",
   "workspace.zoomIn": "Zoom In",
   "workspace.toggleActualPixelSize": "Toggle actual pixel size",
-  "workspace.zoomOut": "Zoom Out"
+  "workspace.zoomOut": "Zoom Out",
+  "workspace.webZoomIn": "Zoom In on Page",
+  "workspace.webZoomOut": "Zoom Out of Page",
+  "workspace.fitWebPage": "Fit Page Width",
+  "workspace.resetWebZoom": "Reset Page Zoom to 100%"
 } satisfies MessageCatalog;
 
 export default messages;

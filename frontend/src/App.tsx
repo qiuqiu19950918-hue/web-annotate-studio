@@ -393,6 +393,7 @@ export default function App() {
               merged.url = page.url;
               merged.webLive = page.webLive;
               merged.webLoading = page.webLoading;
+              merged.webZoom = page.webZoom;
               if (page.imageUrl !== edited.imageUrl || page.width !== edited.width || page.height !== edited.height) {
                 merged.imageUrl = page.imageUrl;
                 merged.imageBytes = page.imageBytes;

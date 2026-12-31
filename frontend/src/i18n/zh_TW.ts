@@ -600,7 +600,11 @@ const messages = {
   "workspace.viewOrExportJson": "查看 / 匯出 JSON",
   "workspace.zoomIn": "放大畫布",
   "workspace.toggleActualPixelSize": "切換原始像素與適應視窗",
-  "workspace.zoomOut": "縮小畫布"
+  "workspace.zoomOut": "縮小畫布",
+  "workspace.webZoomIn": "放大網頁",
+  "workspace.webZoomOut": "縮小網頁",
+  "workspace.fitWebPage": "適應視窗寬度（網頁）",
+  "workspace.resetWebZoom": "恢復網頁 100% 縮放"
 } satisfies MessageCatalog;
 
 export default messages;

@@ -598,7 +598,11 @@ const messages = {
   "workspace.viewOrExportJson": "查看 / 导出 JSON",
   "workspace.zoomIn": "放大画布",
   "workspace.toggleActualPixelSize": "切换原始像素与适应窗口",
-  "workspace.zoomOut": "缩小画布"
+  "workspace.zoomOut": "缩小画布",
+  "workspace.webZoomIn": "放大网页",
+  "workspace.webZoomOut": "缩小网页",
+  "workspace.fitWebPage": "适应窗口宽度（网页）",
+  "workspace.resetWebZoom": "恢复网页 100% 缩放"
 } as const;
 
 export type MessageKey = keyof typeof messages;

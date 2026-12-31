@@ -2183,6 +2183,28 @@ class StartupFlowTests : public QObject {
         QVERIFY(StartupFlowTestAccess::pages(window).first().isWeb);
     }
 
+    void b2WebZoomAndFitRpcReturnTheActivePage() {
+        B2Window window(quietSettings());
+        auto *address = window.findChild<QLineEdit *>("webAddressInput");
+        QVERIFY(address);
+        QTest::keyClicks(address, "http://127.0.0.1:5174/");
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(300);
+        QCOMPARE(StartupFlowTestAccess::pages(window).size(), 1);
+        const QString id = StartupFlowTestAccess::pages(window).first().id;
+        QJsonObject response;
+        StartupFlowTestAccess::observeRpcResult(window, response);
+        StartupFlowTestAccess::rpc(window, "web.zoom", {{"pageId", id}, {"factor", 0.8}});
+        QVERIFY(response["ok"].toBool());
+        QCOMPARE(response["data"].toObject()["pageId"].toString(), id);
+        QVERIFY(response["data"].toObject().contains("zoom"));
+        response = {};
+        StartupFlowTestAccess::rpc(window, "web.fit", {{"pageId", id}});
+        QTRY_VERIFY_WITH_TIMEOUT(!response.isEmpty(), 2000);
+        QVERIFY(response["ok"].toBool());
+        QCOMPARE(response["data"].toObject()["pageId"].toString(), id);
+    }
+
     void b2AddressBarEnterUsesQLineEditFocusEvenWhenWindowWasNotShown() {
         B2Window window(quietSettings());
         window.show();
