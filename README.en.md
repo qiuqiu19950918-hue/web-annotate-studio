@@ -30,7 +30,7 @@
 
 ### Manual
 
-1. Type an address in the top address bar and press Enter (for example `http://127.0.0.1:5173/`). It opens in the current web tab when one is active, otherwise in a new web tab; the empty-workbench Open web page button, the tab strip's Add page → New web page and the address bar's `+` also create tabs.
+1. Type an address in the top address bar and press Enter (for example `http://127.0.0.1:5173/`). It opens in the current web tab when one is active, otherwise in a new web tab; the empty-workbench Open web page button, the tab strip's Add page → New web page and the address bar's `+` also create tabs. The `▾` button beside the address bar lists the 20 most recent addresses, and typing filters that history inline.
 2. Browse as usual — click, scroll, go back and forward. Each web tab has its own WebView2 controller and shares the login profile; `window.open`, downloads, permission prompts and certificate prompts are supported.
 3. Pick any annotation tool (Smart select / Point / Box / Brush / Mosaic / Crop / Explode): the current viewport is immediately frozen into a snapshot for annotation, element splitting and text notes.
 4. **Show page** returns to the live tab and keeps annotations; **Hide page** freezes the current viewport back onto the annotation canvas. Unfrozen web tabs are not included in exports.

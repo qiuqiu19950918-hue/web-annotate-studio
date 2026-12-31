@@ -60,6 +60,7 @@ class StartupFlowTestAccess {
     static const auto &pins(const Controller &controller) { return controller.pins_; }
     static const auto &activePage(const B2Window &window) { return window.activePageId_; }
     static bool webCanvasVisible(const B2Window &window) { return window.webCanvasVisible_; }
+    static QStringList webHistory(const B2Window &window) { return window.webHistory_; }
     static QJsonObject snapshot(B2Window &window) {
         return {{"generation", window.workspaceGeneration_}, {"pages", window.buildPagesJson()}};
     }
@@ -2203,6 +2204,26 @@ class StartupFlowTests : public QObject {
         QTRY_VERIFY_WITH_TIMEOUT(!response.isEmpty(), 2000);
         QVERIFY(response["ok"].toBool());
         QCOMPARE(response["data"].toObject()["pageId"].toString(), id);
+    }
+
+    void b2AddressBarKeepsRecentHistory() {
+        B2Window window(quietSettings());
+        auto *address = window.findChild<QLineEdit *>("webAddressInput");
+        QVERIFY(address);
+        QVERIFY(window.findChild<QPushButton *>("webHistoryButton"));
+        const QString first = QStringLiteral("http://127.0.0.1:5174/");
+        const QString second = QStringLiteral("http://127.0.0.1:5175/");
+        address->setText(first);
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(250);
+        address->setText(second);
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(250);
+        QCOMPARE(StartupFlowTestAccess::webHistory(window), (QStringList{second, first}));
+        address->setText(first);
+        QTest::keyClick(address, Qt::Key_Return);
+        QTest::qWait(250);
+        QCOMPARE(StartupFlowTestAccess::webHistory(window), (QStringList{first, second}));
     }
 
     void b2AddressBarEnterUsesQLineEditFocusEvenWhenWindowWasNotShown() {

@@ -28,7 +28,10 @@
 #include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QAbstractItemView>
+#include <QCompleter>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPushButton>
 #include <QPointer>
 #include <QRectF>
@@ -40,7 +43,9 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QSet>
+#include <QStringListModel>
 #include <QScopedValueRollback>
 #include <QScreen>
 #include <QShowEvent>
@@ -129,6 +134,7 @@ QJsonObject rectToJson(const QRectF &r) {
 
 // Canvas size the shell uses for a web tab before its first freeze.
 constexpr QSize kWebPlaceholderSize(1280, 800);
+constexpr int kWebHistoryMax = 20;
 
 QUrl normalizeWebUrl(const QString &text) {
     QString value = text.trimmed();
@@ -543,6 +549,24 @@ void B2Window::buildWebShell() {
     webAddress_->setMinimumWidth(280);
     barLayout->addWidget(webAddress_, 1);
 
+    webHistoryButton_ = makeButton(QStringLiteral("▾"));
+    webHistoryButton_->setObjectName("webHistoryButton");
+    webHistoryButton_->setToolTip(tr("最近打开的网址"));
+    webHistoryModel_ = new QStringListModel(this);
+    webAddressCompleter_ = new QCompleter(webHistoryModel_, this);
+    webAddressCompleter_->setCaseSensitivity(Qt::CaseInsensitive);
+    webAddressCompleter_->setFilterMode(Qt::MatchContains);
+    webAddressCompleter_->setCompletionMode(QCompleter::PopupCompletion);
+    webAddressCompleter_->setMaxVisibleItems(12);
+    webAddress_->setCompleter(webAddressCompleter_);
+    connect(webAddressCompleter_, QOverload<const QString &>::of(&QCompleter::activated), this,
+            [this](const QString &text) {
+        if (text.trimmed().isEmpty()) return;
+        webAddress_->setText(text);
+        openWebUrl(text);
+    });
+    connect(webHistoryButton_, &QPushButton::clicked, this, &B2Window::showWebHistoryMenu);
+
     webNewTab_ = makeButton(QStringLiteral("＋"));
     webNewTab_->setToolTip(tr("新建网页标签"));
     webZoomOut_ = makeButton(QStringLiteral("－"));
@@ -582,6 +606,77 @@ void B2Window::buildWebShell() {
     connect(webZoomIn_, &QPushButton::clicked, this, [activeWeb] { if (auto *w = activeWeb()) w->zoomIn(); });
 
     updateWebBar();
+    loadWebHistory();
+}
+
+QString B2Window::webHistorySettingsPath() const {
+    if (!settingsFile_.isEmpty()) return settingsFile_;
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation)).filePath("settings.ini");
+}
+
+void B2Window::loadWebHistory() {
+    webHistory_.clear();
+    if (QGuiApplication::platformName() != "offscreen") {
+        QSettings settings(webHistorySettingsPath(), QSettings::IniFormat);
+        webHistory_ = settings.value("web/history").toStringList();
+        webHistory_.removeAll(QString());
+        while (webHistory_.size() > kWebHistoryMax) webHistory_.removeLast();
+    }
+    if (webHistoryModel_) webHistoryModel_->setStringList(webHistory_);
+}
+
+void B2Window::saveWebHistory() const {
+    if (QGuiApplication::platformName() == "offscreen") return;
+    QSettings settings(webHistorySettingsPath(), QSettings::IniFormat);
+    settings.setValue("web/history", webHistory_);
+}
+
+void B2Window::recordWebHistory(const QUrl &url) {
+    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https")) return;
+    const QString text = url.toString();
+    if (text.isEmpty()) return;
+    webHistory_.removeAll(text);
+    webHistory_.prepend(text);
+    while (webHistory_.size() > kWebHistoryMax) webHistory_.removeLast();
+    if (webHistoryModel_) webHistoryModel_->setStringList(webHistory_);
+    saveWebHistory();
+}
+
+void B2Window::clearWebHistory() {
+    webHistory_.clear();
+    if (webHistoryModel_) webHistoryModel_->setStringList(webHistory_);
+    saveWebHistory();
+}
+
+void B2Window::showWebHistoryMenu() {
+    QMenu menu(this);
+    menu.setToolTipsVisible(true);
+    if (webHistory_.isEmpty()) {
+        menu.addAction(tr("暂无最近打开的网址"))->setEnabled(false);
+    } else {
+        for (const QString &url : webHistory_) {
+            QAction *action = menu.addAction(url);
+            action->setToolTip(url);
+            connect(action, &QAction::triggered, this, [this, url] {
+                if (webAddress_) webAddress_->setText(url);
+                openWebUrl(url);
+            });
+        }
+    }
+    menu.addSeparator();
+    QAction *clear = menu.addAction(tr("清除历史记录"));
+    connect(clear, &QAction::triggered, this, &B2Window::clearWebHistory);
+    const bool dark = isEffectiveDark();
+    menu.setStyleSheet(dark
+        ? QStringLiteral("QMenu { background:#0b1311; color:#e7efec; border:1px solid #24352e; padding:4px; }"
+                         "QMenu::item { padding:5px 18px 5px 10px; }"
+                         "QMenu::item:selected { background:#2f6b4b; color:#ffffff; }"
+                         "QMenu::separator { height:1px; background:#24352e; margin:4px 6px; }")
+        : QStringLiteral("QMenu { background:#ffffff; color:#16201c; border:1px solid #d4dcd8; padding:4px; }"
+                         "QMenu::item { padding:5px 18px 5px 10px; }"
+                         "QMenu::item:selected { background:#2f6b4b; color:#ffffff; }"
+                         "QMenu::separator { height:1px; background:#e2e7e4; margin:4px 6px; }"));
+    menu.exec(webHistoryButton_->mapToGlobal(QPoint(0, webHistoryButton_->height())));
 }
 
 void B2Window::styleWebBar(bool dark) {
@@ -601,6 +696,13 @@ void B2Window::styleWebBar(bool dark) {
             "QPushButton:disabled { color:#b4bfba; }"
             "QLineEdit { background:#ffffff; border:1px solid #d4dcd8; border-radius:6px; color:#16201c;"
             " padding:3px 8px; selection-background-color:#2f6b4b; selection-color:#ffffff; }"));
+    if (webAddressCompleter_ && webAddressCompleter_->popup()) {
+        webAddressCompleter_->popup()->setStyleSheet(dark
+            ? QStringLiteral("QAbstractItemView { background:#0b1311; color:#e7efec; border:1px solid #24352e;"
+                             " selection-background-color:#2f6b4b; selection-color:#ffffff; outline:0; }")
+            : QStringLiteral("QAbstractItemView { background:#ffffff; color:#16201c; border:1px solid #d4dcd8;"
+                             " selection-background-color:#2f6b4b; selection-color:#ffffff; outline:0; }"));
+    }
 }
 
 B2Page *B2Window::findPage(const QString &pageId) {
@@ -710,6 +812,7 @@ void B2Window::syncWebPageState(B2Page &page) {
     if (url.isValid() && !url.isEmpty() && url != page.webUrl) {
         page.webUrl = url;
         page.routeHint = url.toString().left(2000);
+        recordWebHistory(url);
         changed = true;
     }
     if (loading != page.webLoading) {
@@ -805,6 +908,7 @@ void B2Window::handleWebCanvasRect(const QJsonObject &params) {
 }
 
 QString B2Window::appendWebPage(const QUrl &url) {
+    recordWebHistory(url);
     const bool hadPages = !pages_.isEmpty();
     B2Page page;
     page.id = uniqueId();
@@ -1013,6 +1117,7 @@ void B2Window::openWebUrl(const QUrl &url) {
         focusWebAddress();
         return;
     }
+    recordWebHistory(url);
     if (isMinimized()) setWindowState(windowState() & ~Qt::WindowMinimized);
     show();
     raise();

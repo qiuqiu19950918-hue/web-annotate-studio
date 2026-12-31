@@ -22,6 +22,9 @@
 #include <QVector>
 #include <functional>
 
+class QCompleter;
+class QStringListModel;
+
 namespace h2d {
 
 class WebBrowserPage;
@@ -191,6 +194,12 @@ class B2Window final : public QMainWindow {
     void handleWebLive(const QJsonValue &rpcId, const QJsonObject &params);
     void handleWebZoom(const QJsonValue &rpcId, const QJsonObject &params);
     void handleWebFit(const QJsonValue &rpcId, const QJsonObject &params);
+    void loadWebHistory();
+    void saveWebHistory() const;
+    void recordWebHistory(const QUrl &url);
+    void showWebHistoryMenu();
+    void clearWebHistory();
+    QString webHistorySettingsPath() const;
 
     B2AssetServer server_;
     WebView2Host *webview_ = nullptr;
@@ -201,6 +210,10 @@ class B2Window final : public QMainWindow {
     QPushButton *webReload_ = nullptr;
     QPushButton *webStop_ = nullptr;
     QPushButton *webNewTab_ = nullptr;
+    QPushButton *webHistoryButton_ = nullptr;
+    QCompleter *webAddressCompleter_ = nullptr;
+    QStringListModel *webHistoryModel_ = nullptr;
+    QStringList webHistory_;
     QPushButton *webZoomOut_ = nullptr;
     QPushButton *webZoomReset_ = nullptr;
     QPushButton *webZoomIn_ = nullptr;
